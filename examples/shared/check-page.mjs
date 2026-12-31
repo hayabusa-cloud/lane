@@ -25,19 +25,27 @@ export async function checkPage(run) {
     const get = selector => page.querySelector(selector);
     // The module can still be waiting for a device when the document loads.
     function until(test) {
-      if (test()) return;
+      function check() {
+        if (page.body.classList.contains("plan-only")) throw Error(get("output").value);
+        return test();
+      }
+      if (check()) return;
       return new Promise((resolve, reject) => {
         const observer = new MutationObserver(() => {
-          if (!test()) return;
+          try {
+            if (!check()) return;
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
           observer.disconnect();
           clearTimeout(timer);
-          resolve();
         });
         const timer = setTimeout(() => {
           observer.disconnect();
           reject(new Error("Timed out at " + get("output")?.value));
         }, 10000);
-        observer.observe(page.body, {childList: true, attributes: true, subtree: true});
+        observer.observe(page.body, {childList: true, characterData: true, attributes: true, subtree: true});
       });
     }
     async function loseDevice() {

@@ -93,8 +93,9 @@ jobs:
           fail_ci_if_error: false
 
   webgpu:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Headless Chrome on hosted Ubuntu returned no SwiftShader adapter.
+    runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -103,6 +104,8 @@ jobs:
         with:
           go-version: '1.27.x'
       - name: Run browser checks with SwiftShader
+        shell: pwsh
         run: |
-          google-chrome --version
-          go run ./examples/serve.go -verify google-chrome
+          $edge = Get-Item -LiteralPath "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          Write-Host "Microsoft Edge $($edge.VersionInfo.ProductVersion)"
+          go run ./examples/serve.go -verify $edge.FullName

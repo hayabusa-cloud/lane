@@ -102,7 +102,7 @@ try {
   const adapter = await requestAdapter();
   const checks = await checkDevice(adapter, verify);
   if (!timing) {
-    await checkPage(async (get, until, loseDevice) => {
+    await checkPage(async (get, until) => {
       await until(() => !get("#next").disabled);
       const modes = get(".modes").children;
       for (const [index, bytes, on, trace] of [[0,4,"GPU",plan], [1,8,"CPU",details.plan], [2,12,"GPU",pinned.plan]]) {
@@ -129,13 +129,20 @@ try {
       if (get(".chart strong").textContent !== "View 8" || get("pre").textContent !== details.plan) {
         throw Error("The old click changed the active chart or plan");
       }
+    });
+    checks.push("Dashboard controls across view replacement");
+    await checkPage(async (get, until, loseDevice) => {
+      // A replaced chart can still be reading its mapped range. Start fresh
+      // and wait until both initial charts have consumed their readbacks.
+      await until(() => get(".chart:first-child .alert")?.textContent === "20 or below" &&
+        get(".chart:last-child .high"));
       await loseDevice();
-      modes[2].click();
+      get(".modes").children[2].click();
       if (get(".chart") || !get("#next").disabled || get("pre").textContent !== pinned.plan) {
         throw Error("Expected only plan selection after device loss");
       }
     });
-    checks.push("Dashboard controls across view replacement");
+    checks.push("Plan selection after device loss");
     await checkPage(async (get, until) => {
       await until(() => !get("#next").disabled);
       const {device} = get("canvas").getContext("webgpu").getConfiguration();

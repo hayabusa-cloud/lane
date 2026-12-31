@@ -28,6 +28,14 @@ async function verify(device) {
   const open = await create(device), draw = await renderer(device, canvas);
   const {STORAGE, COPY_SRC, COPY_DST, VERTEX, MAP_READ} = GPUBufferUsage;
   let expected = seed();
+  // Isolate the last particle in the top left. Stream 63 moves four pixels
+  // right per step, far enough to leave its previous center transparent.
+  expected[expected.length-1] = 8 | (8 << 10) | (63 << 19);
+  const image = document.createElement("canvas");
+  image.width = image.height = 32;
+  const ctx = image.getContext("2d", {willReadFrequently:true});
+  ctx.globalCompositeOperation = "copy";
+  const pixel = p => ctx.getImageData(p & 1023, (p >>> 10) & 511, 1, 1).data;
   const size = expected.byteLength;
   const make = () => device.createBuffer({size,usage:STORAGE|COPY_SRC|COPY_DST|VERTEX});
   let field = make(), vertices = make();
@@ -38,16 +46,16 @@ async function verify(device) {
     const step = open({x, y, field, vertices});
     if (step.results.cursor !== x + 1024*y) throw Error("Cursor unavailable on entry");
     step.close();
+    const previous = expected.at(-1);
     expected = expected.map(p => move(p,x,y));
     const count = expected.reduce((sum,p) => sum + (p>>>31),0);
     total += count;
-    draw(await step.results.vertices);
-    const image = document.createElement("canvas");
-    image.width = 128;
-    image.height = 64;
-    const ctx = image.getContext("2d");
-    ctx.drawImage(canvas,0,0,128,64);
-    if (!ctx.getImageData(0,0,128,64).data.some(v=>v)) throw Error("Empty particle draw");
+    const receipt = await step.results.vertices;
+    if (receipt !== vertices) throw Error("Wrong vertex buffer receipt");
+    draw(receipt);
+    ctx.drawImage(canvas,0,0);
+    const [red,,blue] = pixel(expected.at(-1));
+    if (blue <= red || pixel(previous)[3]) throw Error("Particle draw did not follow the current step");
     // Full-field readback belongs only to the checker.
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(vertices,0,check,0,size);
@@ -141,9 +149,10 @@ async function controls(get, until, loseDevice) {
   if (!get("summary").dispatchEvent(space) || !ready()) throw Error("Space started the game");
   const left = get("#ring").style.left;
   // Force loss while the step still has a pending count readback.
-  step.click();
-  get("#play").click();
-  await loseDevice();
+  await loseDevice(() => {
+    step.click();
+    get("#play").click();
+  });
   right();
   if (get("button:enabled") || get("#ring").style.left !== left) throw Error("Active controls after device loss");
 }

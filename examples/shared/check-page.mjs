@@ -42,6 +42,25 @@ export function countReleases(device) {
   return () => count;
 }
 
+// Observe the real map only during the synchronous action in this frame.
+function pendingRead(page, submit) {
+  const buffers = page.defaultView.GPUBuffer.prototype;
+  const map = buffers.mapAsync;
+  let buffer, read;
+  buffers.mapAsync = function(...args) {
+    buffer = this;
+    read = map.apply(this, args);
+    return read;
+  };
+  try {
+    submit();
+  } finally {
+    buffers.mapAsync = map;
+  }
+  if (buffer?.mapState !== "pending") throw Error("Expected a pending read before device loss");
+  return read.catch(error => error);
+}
+
 // Exercise the real controls without exposing test hooks in the examples.
 export async function checkPage(run) {
   const frame = document.createElement("iframe");
@@ -81,22 +100,28 @@ export async function checkPage(run) {
         observer.observe(page.body, {childList: true, characterData: true, attributes: true, subtree: true});
       });
     }
-    async function loseDevice() {
+    async function loseDevice(submit) {
       const context = get("canvas").getContext("webgpu");
       const {device} = context.getConfiguration();
-      const releases = countReleases(device);
+      const read = submit && pendingRead(page, submit);
       const before = get("output").value;
+      if (!page.body.classList.contains("ready")) throw Error(before);
+      const releases = countReleases(device);
       // Losing the device must reject the wait even as its condition becomes true.
       const failure = until(() => !page.body.classList.contains("ready")).catch(error => error.message);
       releaseDevice(device);
-      // A pending map can reject before device.lost settles.
-      const message = await failure;
-      await device.lost;
+      const [message, info, canceled] = await Promise.all([failure, device.lost, read]);
+      if (info.reason !== "destroyed") throw Error(info.message || "Unexpected device loss");
       if (releases() !== 1) throw Error("Expected one device release during loss");
+      // Only this read's cancellation may reach the page before device.lost.
+      if (read && canceled?.name !== "AbortError") {
+        throw canceled ?? Error("Expected the pending read to abort");
+      }
       if (!message || message === before || get("output").value !== message ||
-          page.body.matches(".ready, .plan-only") || !get("pre").textContent) {
+          !page.body.matches(".stopped:not(.ready, .plan-only)") || !get("pre").textContent) {
         throw Error("Expected a stable error and plan after device loss");
       }
+      if (message !== "Device lost. Reload the page." && message !== canceled?.message) throw Error(message);
     }
     await run(get, until, loseDevice);
   } finally {

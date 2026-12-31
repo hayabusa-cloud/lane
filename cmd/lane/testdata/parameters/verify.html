@@ -5,9 +5,11 @@
 <pre>Checking shared field parameters…</pre>
 <script type="module">
 import {create} from "./parameters.mjs";
+import { requestAdapter } from "../check-page.mjs";
 const status = document.querySelector("pre");
 try {
-  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const adapter = await requestAdapter();
+  const device = await adapter.requestDevice();
   device.pushErrorScope("validation");
   const open = await create(device);
   for (const n of [1, 63, 64, 65, 4097]) {

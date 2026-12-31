@@ -7,12 +7,12 @@
 <pre>Checking selections across frames…</pre>
 <script type="module">
 import {create, timeline} from "./selection.mjs";
+import { requestAdapter } from "../check-page.mjs";
 
 const status = document.querySelector("pre");
 let device;
 try {
-  const adapter = await navigator.gpu?.requestAdapter();
-  if (!adapter) throw Error("WebGPU unavailable");
+  const adapter = await requestAdapter();
   device = await adapter.requestDevice();
   const state = timeline(await create(device), {revision:7, selected:0});
   const first = await state.advance(0, {id:713});

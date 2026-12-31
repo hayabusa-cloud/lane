@@ -7,10 +7,12 @@
 <pre>Running…</pre>
 <script type="module">
 import { create } from "./rounds.mjs";
+import { requestAdapter } from "../check-page.mjs";
 const status = document.querySelector("pre");
 function check(ok, message) { if (!ok) throw Error(message); }
 try {
-  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const adapter = await requestAdapter();
+  const device = await adapter.requestDevice();
   const view = await create(device);
   const buffers = [];
   function words(...values) {

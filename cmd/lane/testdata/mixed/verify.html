@@ -7,6 +7,7 @@
 <pre>Running…</pre>
 <script type="module">
 import { create } from "./mixed.mjs";
+import { requestAdapter } from "../check-page.mjs";
 
 const status = document.querySelector("pre");
 function assert(test, message) {
@@ -21,8 +22,8 @@ const shift = (x, n) => n >= 32 ? 0 : word((BigInt(x) << BigInt(n)) ^ (BigInt(x)
 
 let device;
 try {
-  const gpu = await navigator.gpu.requestAdapter();
-  device = await gpu.requestDevice();
+  const adapter = await requestAdapter();
+  device = await adapter.requestDevice();
   device.pushErrorScope("validation");
   const open = await create(device);
   function input(values, usage) {

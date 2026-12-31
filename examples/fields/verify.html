@@ -17,6 +17,7 @@ and a sum over nine buffers.</p>
 <pre></pre>
 <script type="module">
 import { create } from "./fields.mjs";
+import { requestAdapter } from "../check-page.mjs";
 const status = document.querySelector("output");
 const log = document.querySelector("pre");
 const check = (ok, message) => { if (!ok) throw Error(message); };
@@ -26,7 +27,7 @@ function equal(words, want, label) {
 }
 let device;
 try {
-  const adapter = await navigator.gpu.requestAdapter();
+  const adapter = await requestAdapter();
   device = await adapter.requestDevice();
   const name = adapter.info.architecture || "WebGPU";
   status.textContent = "Checking "+name+" · create pipelines";

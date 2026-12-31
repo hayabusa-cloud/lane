@@ -6,12 +6,14 @@
 <pre>Checking selection endpoints…</pre>
 <script type="module">
 import { create } from "./requirements.mjs";
+import { requestAdapter } from "../check-page.mjs";
 
 const status = document.querySelector("pre");
 function check(ok, message) { if (!ok) throw Error(message); }
 let device;
 try {
-  device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const adapter = await requestAdapter();
+  device = await adapter.requestDevice();
   const select = await create(device);
   function open(x, y) {
     const ids = device.createBuffer({size:8, usage:GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});

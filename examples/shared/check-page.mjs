@@ -2,6 +2,13 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
+export async function requestAdapter() {
+  if (!navigator.gpu) throw Error("WebGPU is unavailable.");
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw Error("No compatible WebGPU adapter was found.");
+  return adapter;
+}
+
 // Exercise the real controls without exposing test hooks in the examples.
 export async function checkPage(run) {
   const frame = document.createElement("iframe");

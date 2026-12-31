@@ -7,6 +7,7 @@
 <pre>Checking frame snapshots…</pre>
 <script type="module">
 import {create, timeline} from "./frame.mjs";
+import { requestAdapter } from "../check-page.mjs";
 
 const status = document.querySelector("pre");
 let device;
@@ -87,8 +88,7 @@ async function run(open, count, wrapped) {
 }
 
 try {
-  const adapter = await navigator.gpu?.requestAdapter();
-  if (!adapter) throw Error("WebGPU unavailable");
+  const adapter = await requestAdapter();
   device = await adapter.requestDevice();
   const open = await create(device);
   for (const count of [1, 7, 65536]) {

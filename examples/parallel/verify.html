@@ -20,6 +20,7 @@ root then passes through two CPU callbacks before the final GPU write.</p>
 <pre></pre>
 <script type="module">
 import { create } from "./parallel.mjs";
+import { requestAdapter } from "../check-page.mjs";
 const status = document.querySelector("output");
 const log = document.querySelector("pre");
 const check = (ok, message) => { if (!ok) throw Error(message); };
@@ -31,7 +32,7 @@ function tree(a, lo = 0, n = a.length) {
 }
 let device;
 try {
-  const adapter = await navigator.gpu.requestAdapter();
+  const adapter = await requestAdapter();
   device = await adapter.requestDevice();
   const name = adapter.info.architecture || "WebGPU";
   status.textContent = "Checking "+name+" · create pipelines";

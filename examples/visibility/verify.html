@@ -5,6 +5,7 @@
 <pre>Checking visibility…</pre>
 <script type="module">
 import {create} from "./visibility.mjs";
+import { requestAdapter } from "../check-page.mjs";
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 
@@ -92,8 +93,7 @@ function progress(n, ...steps) {
   log.textContent = ["Checking", adapterName, n+" points", ...steps].join(" · ");
 }
 try {
-  const adapter = await navigator.gpu?.requestAdapter();
-  if (!adapter) throw Error("WebGPU unavailable");
+  const adapter = await requestAdapter();
   adapterName = [adapter.info.vendor, adapter.info.architecture].join(" ").trim() || "WebGPU";
   log.textContent = "Checking "+adapterName+" · create device and compute pipelines";
   device = await adapter.requestDevice();

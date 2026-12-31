@@ -20,6 +20,7 @@ pre { white-space:pre-wrap; color:#88e2cb }
 <pre>Checking selections…</pre>
 <script type="module">
 import {create} from "./inspection.mjs";
+import { requestAdapter } from "../check-page.mjs";
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 
@@ -101,7 +102,7 @@ async function confirm(p, revision, id) {
 }
 
 async function device() {
-  const adapter = await navigator.gpu.requestAdapter();
+  const adapter = await requestAdapter();
   return adapter.requestDevice();
 }
 

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
+import { releaseDevice } from "./preview.mjs";
+
 export async function requestAdapter() {
   if (!navigator.gpu) throw Error("WebGPU is unavailable.");
   const adapter = await navigator.gpu.requestAdapter();
@@ -30,6 +32,14 @@ export async function checkDevice(adapter, run) {
   const info = await device.lost;
   if (info.reason !== "destroyed") throw Error(info.message || "Unexpected device loss");
   return result;
+}
+
+// Count every call and always forward it to the real device.
+export function countReleases(device) {
+  const destroy = device.destroy.bind(device);
+  let count = 0;
+  device.destroy = () => { count++; destroy(); };
+  return () => count;
 }
 
 // Exercise the real controls without exposing test hooks in the examples.
@@ -74,13 +84,15 @@ export async function checkPage(run) {
     async function loseDevice() {
       const context = get("canvas").getContext("webgpu");
       const {device} = context.getConfiguration();
+      const releases = countReleases(device);
       const before = get("output").value;
       // Losing the device must reject the wait even as its condition becomes true.
       const failure = until(() => !page.body.classList.contains("ready")).catch(error => error.message);
-      device.destroy();
+      releaseDevice(device);
       // A pending map can reject before device.lost settles.
       const message = await failure;
       await device.lost;
+      if (releases() !== 1) throw Error("Expected one device release during loss");
       if (!message || message === before || get("output").value !== message ||
           page.body.matches(".ready, .plan-only") || !get("pre").textContent) {
         throw Error("Expected a stable error and plan after device loss");

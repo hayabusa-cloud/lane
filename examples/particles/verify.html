@@ -8,7 +8,7 @@
 <script type="module">
 import { create, plan } from "./particles.mjs";
 import { renderer, seed } from "./field.mjs";
-import { checkDevice, checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
+import { checkDevice, checkPage, checkRedrawFailure, countReleases, requestAdapter } from "../check-page.mjs";
 
 // Compare the GPU result with ordinary signed coordinate arithmetic.
 function move(p, x, y) {
@@ -140,10 +140,28 @@ async function controls(get, until, loseDevice) {
   const space = new KeyboardEvent("keydown",{code:"Space",bubbles:true,cancelable:true});
   if (!get("summary").dispatchEvent(space) || !ready()) throw Error("Space started the game");
   const left = get("#ring").style.left;
+  // Force loss while the step still has a pending count readback.
+  step.click();
   get("#play").click();
   await loseDevice();
   right();
   if (get("button:enabled") || get("#ring").style.left !== left) throw Error("Active controls after device loss");
+}
+
+async function checkExit() {
+  let releases;
+  await checkPage(async (get, until) => {
+    const step = get("#step");
+    await until(() => !step.disabled);
+    const {device} = get("canvas").getContext("webgpu").getConfiguration();
+    releases = countReleases(device);
+    // A cached page can resume. Removing the frame ends the pending step.
+    const page = step.ownerDocument.defaultView;
+    page.dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+    step.click();
+    if (releases() || !get("#cursor").textContent) throw Error("Cached page lost its game");
+  });
+  if (releases() !== 1) throw Error("Expected one device release on page exit");
 }
 
 const status = document.querySelector("pre");
@@ -151,6 +169,7 @@ try {
   const adapter = await requestAdapter();
   await checkDevice(adapter, verify);
   await checkPage(controls);
+  await checkExit();
   await checkRedrawFailure("#reset");
   status.textContent = "PASS · 8,192 particles, five updates, rendered pixels, cursor, count, pause and restart";
 } catch(error) { status.textContent = "FAIL "+error.message; }

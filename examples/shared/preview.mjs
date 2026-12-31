@@ -7,13 +7,34 @@
 const session = new AbortController();
 export const signal = session.signal;
 
+// The preview and its parent check load separate copies of this module.
+// Share the release decision on the device before a pending read can reject.
+const released = Symbol.for("lane.preview.released");
+export function releaseDevice(device) {
+  if (device[released]) return;
+  device[released] = true;
+  device.destroy();
+}
+
 export async function connect() {
+  // A cached page can resume. A departing page can still be awaiting a device.
+  window.addEventListener("pagehide", event => {
+    if (!event.persisted) session.abort();
+  }, {signal});
   const adapter = await navigator.gpu?.requestAdapter();
+  signal.throwIfAborted();
   if (!adapter) throw Error("WebGPU is unavailable.");
   const device = await adapter.requestDevice();
-  signal.addEventListener("abort", () => device.destroy(), {once:true});
+  if (signal.aborted) {
+    releaseDevice(device);
+    throw signal.reason;
+  }
+  signal.addEventListener("abort", () => releaseDevice(device), {once:true});
   device.addEventListener("uncapturederror", event => stop(event.error), {signal});
-  device.lost.then(() => stop(Error("Device lost. Reload the page.")));
+  device.lost.then(() => {
+    device[released] = true;
+    stop(Error("Device lost. Reload the page."));
+  });
   document.body.classList.add("ready");
   return device;
 }

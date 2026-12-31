@@ -34,6 +34,23 @@ export async function checkDevice(adapter, run) {
   return result;
 }
 
+// Interrupt the first setup wait. The device stays live for the next run.
+export async function checkCanceledSetup(device, setup) {
+  const session = new AbortController();
+  const pending = setup(session.signal);
+  session.abort();
+  device.createRenderPipelineAsync = () => { throw Error("Started a render pipeline after cancellation"); };
+  try {
+    await pending;
+  } catch (error) {
+    if (error === session.signal.reason) return;
+    throw error;
+  } finally {
+    delete device.createRenderPipelineAsync;
+  }
+  throw Error("Renderer finished after cancellation");
+}
+
 // Count every call and always forward it to the real device.
 export function countReleases(device) {
   const destroy = device.destroy.bind(device);
@@ -42,28 +59,10 @@ export function countReleases(device) {
   return () => count;
 }
 
-// Observe the real map only during the synchronous action in this frame.
-function pendingRead(page, submit) {
-  const buffers = page.defaultView.GPUBuffer.prototype;
-  const map = buffers.mapAsync;
-  let buffer, read;
-  buffers.mapAsync = function(...args) {
-    buffer = this;
-    read = map.apply(this, args);
-    return read;
-  };
-  try {
-    submit();
-  } finally {
-    buffers.mapAsync = map;
-  }
-  if (buffer?.mapState !== "pending") throw Error("Expected a pending read before device loss");
-  return read.catch(error => error);
-}
-
 // Exercise the real controls without exposing test hooks in the examples.
 export async function checkPage(run) {
   const frame = document.createElement("iframe");
+  let releases;
   // A display:none frame cannot exercise keyboard focus.
   frame.style.cssText = "position:fixed;inset:0;opacity:0;pointer-events:none";
   frame.tabIndex = -1;
@@ -100,17 +99,17 @@ export async function checkPage(run) {
         observer.observe(page.body, {childList: true, characterData: true, attributes: true, subtree: true});
       });
     }
-    async function loseDevice(submit) {
-      const context = get("canvas").getContext("webgpu");
-      const {device} = context.getConfiguration();
-      const read = submit && pendingRead(page, submit);
+    async function loseDevice(read) {
       const before = get("output").value;
       if (!page.body.classList.contains("ready")) throw Error(before);
-      const releases = countReleases(device);
+      const context = get("canvas").getContext("webgpu");
+      const {device} = context.getConfiguration();
+      if (read && read.buffer.mapState !== "pending") throw Error("Expected a pending read before device loss");
+      releases = countReleases(device);
       // Losing the device must reject the wait even as its condition becomes true.
       const failure = until(() => !page.body.classList.contains("ready")).catch(error => error.message);
       releaseDevice(device);
-      const [message, info, canceled] = await Promise.all([failure, device.lost, read]);
+      const [message, info, canceled] = await Promise.all([failure, device.lost, read?.promise.catch(error => error)]);
       if (info.reason !== "destroyed") throw Error(info.message || "Unexpected device loss");
       if (releases() !== 1) throw Error("Expected one device release during loss");
       // Only this read's cancellation may reach the page before device.lost.
@@ -127,6 +126,8 @@ export async function checkPage(run) {
   } finally {
     frame.remove();
   }
+  // A pagehide handler can release an already lost device during removal.
+  if (releases && releases() !== 1) throw Error("Expected one device release through page exit");
 }
 
 // Interrupt a redraw after startup, while the page still owns its device.

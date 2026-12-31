@@ -115,9 +115,12 @@ signal.addEventListener("abort", () => {
 }, {once:true});
 
 async function start(device) {
-  const draw = await histogram(device);
+  const draw = await histogram(device, signal);
   const handlers = [];
-  for (const program of programs) handlers.push(await program.module.create(device));
+  for (const program of programs) {
+    if (signal.aborted) return;
+    handlers.push(await program.module.create(device));
+  }
   if (signal.aborted) return;
   let serial = 7, open, pending;
   const views = [];
@@ -185,7 +188,7 @@ modes.forEach((button, i) => {
 });
 try {
   const device = await connect();
-  await start(device);
+  if (!signal.aborted) await start(device);
 } catch (error) { stop(error); }
 </script>
 </html>

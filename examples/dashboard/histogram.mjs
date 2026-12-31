@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Count samples once. Only the maximum of each half is passed to lane.
-export async function histogram(device) {
+export async function histogram(device, signal) {
   const format = navigator.gpu.getPreferredCanvasFormat();
   const count = await device.createComputePipelineAsync({
     layout: "auto", compute: { entryPoint: "count", module: device.createShaderModule({code: `
@@ -18,6 +18,7 @@ export async function histogram(device) {
         if (samples[id.x] < 8u) { atomicMax(&left, n); } else { atomicMax(&right, n); }
       }`}) }
   });
+  signal?.throwIfAborted();
   const bars = device.createShaderModule({code: `
     @group(0) @binding(0) var<storage, read> bins: array<u32, 16>;
     struct Bar { @builtin(position) pos: vec4f, @location(0) color: vec3f }

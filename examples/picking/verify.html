@@ -9,7 +9,7 @@
 <script type="module">
 import { renderer } from "./scene.mjs";
 import { plan } from "./picking.mjs";
-import { checkDevice, checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
+import { checkCanceledSetup, checkDevice, checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
 
 async function play(get, until, loseDevice) {
   const next = get("#next");
@@ -102,6 +102,7 @@ async function play(get, until, loseDevice) {
 }
 
 async function verify(device) {
+  await checkCanceledSetup(device, signal => renderer(device, signal));
   const draw = await renderer(device);
   const canvas = document.createElement("canvas");
   const a = draw(canvas, 7);

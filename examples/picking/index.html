@@ -91,7 +91,7 @@ const next = get("#next"), reset = get("#reset"), mark = get("#mark");
 const locks = [...document.querySelectorAll("#locks span")];
 
 async function start(device) {
-  const draw = await renderer(device);
+  const draw = await renderer(device, signal);
   if (signal.aborted) return;
   const claimed = new Set();
   let scene, number, angle, x, y, active, drag;
@@ -240,7 +240,7 @@ async function start(device) {
 try {
   get("pre").textContent = plan;
   const device = await connect();
-  await start(device);
+  if (!signal.aborted) await start(device);
 } catch (error) { stop(error); }
 </script>
 </html>

@@ -8,7 +8,7 @@
 <script type="module">
 import { create, plan } from "./particles.mjs";
 import { renderer, seed } from "./field.mjs";
-import { checkDevice, checkPage, checkRedrawFailure, countReleases, requestAdapter } from "../check-page.mjs";
+import { checkCanceledSetup, checkDevice, checkPage, checkRedrawFailure, countReleases, requestAdapter } from "../check-page.mjs";
 
 // Compare the GPU result with ordinary signed coordinate arithmetic.
 function move(p, x, y) {
@@ -25,6 +25,7 @@ async function verify(device) {
   const canvas = document.createElement("canvas");
   canvas.width = 1024;
   canvas.height = 512;
+  await checkCanceledSetup(device, signal => renderer(device, canvas, signal));
   const open = await create(device), draw = await renderer(device, canvas);
   const {STORAGE, COPY_SRC, COPY_DST, VERTEX, MAP_READ} = GPUBufferUsage;
   let expected = seed();
@@ -32,10 +33,12 @@ async function verify(device) {
   // right per step, far enough to leave its previous center transparent.
   expected[expected.length-1] = 8 | (8 << 10) | (63 << 19);
   const image = document.createElement("canvas");
-  image.width = image.height = 32;
+  image.width = canvas.width;
+  image.height = canvas.height;
   const ctx = image.getContext("2d", {willReadFrequently:true});
   ctx.globalCompositeOperation = "copy";
-  const pixel = p => ctx.getImageData(p & 1023, (p >>> 10) & 511, 1, 1).data;
+  // The low 19 bits encode y*1024 + x. Each pixel occupies four bytes.
+  const pixel = p => (p & 0x7ffff) * 4;
   const size = expected.byteLength;
   const make = () => device.createBuffer({size,usage:STORAGE|COPY_SRC|COPY_DST|VERTEX});
   let field = make(), vertices = make();
@@ -54,8 +57,14 @@ async function verify(device) {
     if (receipt !== vertices) throw Error("Wrong vertex buffer receipt");
     draw(receipt);
     ctx.drawImage(canvas,0,0);
-    const [red,,blue] = pixel(expected.at(-1));
-    if (blue <= red || pixel(previous)[3]) throw Error("Particle draw did not follow the current step");
+    const pixels = ctx.getImageData(0,0,image.width,image.height).data;
+    const center = pixel(expected.at(-1));
+    if (pixels[center+2] <= pixels[center] || pixels[pixel(previous)+3]) {
+      throw Error("Particle draw did not follow the current step");
+    }
+    // Dust, gold and flashes all contribute blue at their centers.
+    const missing = expected.findIndex(p => !pixels[pixel(p)+2]);
+    if (missing !== -1) throw Error("Missing rendered particle at index "+missing);
     // Full-field readback belongs only to the checker.
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(vertices,0,check,0,size);
@@ -72,6 +81,27 @@ async function verify(device) {
   field.destroy();
   vertices.destroy();
   check.destroy();
+}
+
+// Observe only the maps issued synchronously by Step in the game frame.
+function pendingCount(step) {
+  const buffers = step.ownerDocument.defaultView.GPUBuffer.prototype;
+  const map = buffers.mapAsync;
+  let calls = 0, read;
+  buffers.mapAsync = function(...args) {
+    calls++;
+    const [mode, offset = 0, size = this.size - offset] = args;
+    const promise = map.apply(this, args);
+    if (mode === GPUMapMode.READ && size === 4) read = {buffer:this, promise};
+    return promise;
+  };
+  try {
+    step.click();
+  } finally {
+    buffers.mapAsync = map;
+  }
+  if (calls !== 1 || !read) throw Error("Expected one four-byte count read from Step");
+  return read;
 }
 
 async function controls(get, until, loseDevice) {
@@ -149,10 +179,9 @@ async function controls(get, until, loseDevice) {
   if (!get("summary").dispatchEvent(space) || !ready()) throw Error("Space started the game");
   const left = get("#ring").style.left;
   // Force loss while the step still has a pending count readback.
-  await loseDevice(() => {
-    step.click();
-    get("#play").click();
-  });
+  const count = pendingCount(step);
+  get("#play").click();
+  await loseDevice(count);
   right();
   if (get("button:enabled") || get("#ring").style.left !== left) throw Error("Active controls after device loss");
 }

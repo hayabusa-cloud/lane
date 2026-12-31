@@ -6,8 +6,9 @@
 // the visible color and object ID. Only the latter is needed for a pick.
 import { create } from "./picking.mjs";
 
-export async function renderer(device) {
+export async function renderer(device, signal) {
   const open = await create(device);
+  signal?.throwIfAborted();
   const format = navigator.gpu.getPreferredCanvasFormat();
   const shader = device.createShaderModule({code: `
     @group(0) @binding(0) var<uniform> camera: vec4f;
@@ -62,6 +63,7 @@ export async function renderer(device) {
     fragment: {module: shader, entryPoint: "fragment", targets: [{format}, {format:"r32uint"}]},
     depthStencil: {format:"depth24plus", depthWriteEnabled:true, depthCompare:"less"}
   });
+  signal?.throwIfAborted();
   const camera = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   const bind = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
     entries:[{binding:0,resource:{buffer:camera}}]});

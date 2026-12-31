@@ -15,7 +15,7 @@ const cursorLabel = get("#cursor");
 async function start(device) {
   const open = await create(device);
   if (signal.aborted) return;
-  const draw = await renderer(device, canvas);
+  const draw = await renderer(device, canvas, signal);
   if (signal.aborted) return;
   const initial = seed();
   const {STORAGE, VERTEX, COPY_DST} = GPUBufferUsage;
@@ -161,5 +161,5 @@ async function start(device) {
 try {
   get("pre").textContent = plan;
   const device = await connect();
-  await start(device);
+  if (!signal.aborted) await start(device);
 } catch (error) { stop(error); }

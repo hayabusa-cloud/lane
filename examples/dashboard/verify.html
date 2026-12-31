@@ -11,7 +11,7 @@ import { create, plan } from "./dashboard.mjs";
 import * as details from "./details.mjs";
 import * as pinned from "./pinned.mjs";
 import { histogram, samples } from "./histogram.mjs";
-import { checkDevice, checkPage, requestAdapter } from "./check-page.mjs";
+import { checkCanceledSetup, checkDevice, checkPage, requestAdapter } from "./check-page.mjs";
 const timing = new URLSearchParams(location.search).has("measure");
 
 // Handwritten baseline for one comparison, one four-byte copy and one map.
@@ -79,6 +79,7 @@ async function verify(device) {
     input.right.destroy();
     checked.push([a,b].join(", ") + " → " + want);
   }
+  await checkCanceledSetup(device, signal => histogram(device, signal));
   const draw = await histogram(device);
   const a = draw(document.createElement("canvas"), samples(7), view);
   const b = draw(document.createElement("canvas"), samples(8), view);

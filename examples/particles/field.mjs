@@ -20,7 +20,7 @@ export function seed() {
 }
 
 // One instance reads one packed word directly from the Store destination.
-export async function renderer(device, canvas) {
+export async function renderer(device, canvas, signal) {
   const format = navigator.gpu.getPreferredCanvasFormat();
   const context = canvas.getContext("webgpu");
   context.configure({device, format, alphaMode:"premultiplied"});
@@ -49,6 +49,7 @@ export async function renderer(device, canvas) {
       return vec4f(v.color*a, a);
     }`});
   const {messages} = await module.getCompilationInfo();
+  signal?.throwIfAborted();
   for (const m of messages) if (m.type === "error") throw Error(m.lineNum + " " + m.message);
   const pipeline = await device.createRenderPipelineAsync({
     layout:"auto", vertex:{module,entryPoint:"vertex",buffers:[

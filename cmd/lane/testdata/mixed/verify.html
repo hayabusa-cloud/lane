@@ -7,9 +7,8 @@
 <pre>Running…</pre>
 <script type="module">
 import { create } from "./mixed.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
-const status = document.querySelector("pre");
 function assert(test, message) {
   if (!test) throw new Error(message);
 }
@@ -20,11 +19,7 @@ const mix = (x, y) => word(BigInt(x) * 4294967281n + BigInt(y));
 const clear = x => word((BigInt(x) & ~3n) / 3n + BigInt(x) % 7n);
 const shift = (x, n) => n >= 32 ? 0 : word((BigInt(x) << BigInt(n)) ^ (BigInt(x) >> BigInt(n)) ^ (1n << BigInt(n)));
 
-let device;
-try {
-  const adapter = await requestAdapter();
-  device = await adapter.requestDevice();
-  device.pushErrorScope("validation");
+async function verify(device) {
   const open = await create(device);
   function input(values, usage) {
     const buffer = device.createBuffer({size: 4 * values.length, usage: usage | GPUBufferUsage.COPY_DST});
@@ -176,12 +171,15 @@ try {
   }
   table.destroy();
   check.destroy();
-  const err = await device.popErrorScope();
-  if (err) throw err;
+  return steps;
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  const steps = await checkDevice(adapter, verify);
   status.textContent = "PASS " + steps + " CPU/GPU cases with uploads, stores, cancellation and selection";
 } catch (error) {
   status.textContent = "FAIL " + error.message;
-} finally {
-  device?.destroy();
 }
 </script>

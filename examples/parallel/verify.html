@@ -20,7 +20,7 @@ root then passes through two CPU callbacks before the final GPU write.</p>
 <pre></pre>
 <script type="module">
 import { create } from "./parallel.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 const status = document.querySelector("output");
 const log = document.querySelector("pre");
 const check = (ok, message) => { if (!ok) throw Error(message); };
@@ -30,14 +30,9 @@ function tree(a, lo = 0, n = a.length) {
   const m = 2 ** Math.floor(Math.log2(n - 1));
   return word(tree(a, lo, m) - tree(a, lo + m, n - m));
 }
-let device;
-try {
-  const adapter = await requestAdapter();
-  device = await adapter.requestDevice();
-  const name = adapter.info.architecture || "WebGPU";
+
+async function run(device, name) {
   status.textContent = "Checking "+name+" · create pipelines";
-  const errors = [];
-  device.addEventListener("uncapturederror", e => errors.push(e.error.message));
   const view = await create(device);
   const buffer = size => device.createBuffer({size,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
@@ -106,17 +101,17 @@ try {
   for (const n of lengths) await verify(n, false);
   log.textContent += "\nIdentical inputs\n" + header;
   for (const n of repeat) await verify(n, true);
-  check(!errors.length, errors.join("\n"));
   status.textContent = "Checking "+name+" · device release";
-  device.destroy();
-  const info = await device.lost;
-  check(info.reason === "destroyed", info.message || "unexpected device loss");
-  device = undefined;
-  status.textContent = "PASS · " + lengths.length + " lengths, 1 through 262,145 words · " +
+  return lengths.length + " lengths, 1 through 262,145 words · " +
     repeat.length + " CPU/GPU comparisons · " + name;
+}
+
+try {
+  const adapter = await requestAdapter();
+  const name = adapter.info.architecture || "WebGPU";
+  const summary = await checkDevice(adapter, device => run(device, name));
+  status.textContent = "PASS · " + summary;
 } catch (e) {
   status.textContent = "FAIL · " + status.textContent + " · " + e.message;
-} finally {
-  device?.destroy();
 }
 </script>

@@ -6,14 +6,11 @@
 <pre>Checking selection endpoints…</pre>
 <script type="module">
 import { create } from "./requirements.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
-const status = document.querySelector("pre");
 function check(ok, message) { if (!ok) throw Error(message); }
-let device;
-try {
-  const adapter = await requestAdapter();
-  device = await adapter.requestDevice();
+
+async function verify(device) {
   const select = await create(device);
   function open(x, y) {
     const ids = device.createBuffer({size:8, usage:GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
@@ -45,10 +42,14 @@ try {
     probe.close();
     ids.destroy();
   }
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  await checkDevice(adapter, verify);
   status.textContent = "PASS · two views, independent endpoints, canceled preview and repeated confirmation";
 } catch (e) {
   status.textContent = "FAIL · " + e.message;
-} finally {
-  device?.destroy();
 }
 </script>

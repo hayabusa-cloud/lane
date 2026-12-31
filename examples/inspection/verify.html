@@ -20,7 +20,7 @@ pre { white-space:pre-wrap; color:#88e2cb }
 <pre>Checking selections…</pre>
 <script type="module">
 import {create} from "./inspection.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 
@@ -101,18 +101,8 @@ async function confirm(p, revision, id) {
   p.close();
 }
 
-async function device() {
-  const adapter = await requestAdapter();
-  return adapter.requestDevice();
-}
-
-const log = document.querySelector("pre");
-let current;
-try {
-  current = await device();
-  const original = current;
-  original.pushErrorScope("validation");
-  const draw = await renderer(original);
+async function verify(device) {
+  const draw = await renderer(device);
   const first = draw(7);
   const a = first.probe(), mismatch = first.probe({rightX:172}), hidden = first.probe({z:2});
   check(a.cancel("preview"), "pending preview");
@@ -120,36 +110,30 @@ try {
   const newer = draw(8);
   const b = newer.probe();
   await Promise.all([confirm(b,8,823), confirm(a,7,723), confirm(mismatch,7,0), confirm(hidden,7,0)]);
-  const error = await original.popErrorScope();
-  if (error) throw error;
+  return newer;
+}
 
+async function restore(device) {
+  const restored = (await renderer(device))(8);
+  await confirm(restored.probe(),8,823);
+  restored.close();
+}
+
+const log = document.querySelector("pre");
+try {
   // Keep an old handle to make sure loss cannot silently rebind a probe.
+  const newer = await checkDevice(await requestAdapter(), verify);
   log.textContent = "Checking device loss and stale observations…";
-  original.destroy();
-  check((await original.lost).reason === "destroyed", "unexpected original device loss");
-  current = undefined;
   const stale = newer.probe();
   await stale.ready.confirm.then(() => { throw new Error("admitted on a lost device"); },
     e => check(e.message.includes("device lost"), e.message));
   stale.close();
   newer.close();
   log.textContent = "Checking the restored selection…";
-  current = await device();
-  const replacement = current;
-  replacement.pushErrorScope("validation");
-  const restored = (await renderer(replacement))(8);
-  await confirm(restored.probe(),8,823);
-  restored.close();
-  const restoredError = await replacement.popErrorScope();
-  if (restoredError) throw restoredError;
-  replacement.destroy();
-  check((await replacement.lost).reason === "destroyed", "unexpected replacement device loss");
-  current = undefined;
+  await checkDevice(await requestAdapter(), restore);
   log.textContent = "PASS · two eyes, three slices, cancellation, overlapping revisions and device replacement";
 } catch (e) {
   log.textContent = "FAIL\n"+log.textContent+"\n"+e.message;
-} finally {
-  current?.destroy();
 }
 </script>
 </html>

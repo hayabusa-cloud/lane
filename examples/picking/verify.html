@@ -9,7 +9,7 @@
 <script type="module">
 import { renderer } from "./scene.mjs";
 import { plan } from "./picking.mjs";
-import { checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
+import { checkDevice, checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
 
 async function play(get, until, loseDevice) {
   const next = get("#next");
@@ -100,11 +100,8 @@ async function play(get, until, loseDevice) {
     throw Error("Active selection after device loss");
   }
 }
-const status = document.querySelector("pre");
-try {
-  const adapter = await requestAdapter();
-  const device = await adapter.requestDevice();
-  device.pushErrorScope("validation");
+
+async function verify(device) {
   const draw = await renderer(device);
   const canvas = document.createElement("canvas");
   const a = draw(canvas, 7);
@@ -141,9 +138,12 @@ try {
   if (old.child("confirm").results.id !== 713 || old.child("confirm").results.id !== 713) {
     throw new Error("Confirmation lost its original view");
   }
-  const error = await device.popErrorScope();
-  if (error) throw error;
-  device.destroy();
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  await checkDevice(adapter, verify);
   await checkPage(play);
   await checkRedrawFailure("#next");
   status.textContent = ["PASS", adapter.info.vendor, adapter.info.architecture,

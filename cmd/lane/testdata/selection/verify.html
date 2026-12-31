@@ -7,13 +7,9 @@
 <pre>Checking selections across frames…</pre>
 <script type="module">
 import {create, timeline} from "./selection.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
-const status = document.querySelector("pre");
-let device;
-try {
-  const adapter = await requestAdapter();
-  device = await adapter.requestDevice();
+async function verify(device) {
   const state = timeline(await create(device), {revision:7, selected:0});
   const first = await state.advance(0, {id:713});
   const second = await state.advance(1, {id:813});
@@ -41,11 +37,15 @@ try {
     const value = await gpu;
     if (value !== want) throw Error(`view ${view}, ID ${id} returned ${value} on the GPU`);
   }
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  await checkDevice(adapter, verify);
   status.textContent = "PASS · CPU and GPU selections stayed bound to views 7 and 8";
 } catch (error) {
   status.textContent = "FAIL · " + error.message;
-} finally {
-  device?.destroy();
 }
 </script>
 </html>

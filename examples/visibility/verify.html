@@ -5,7 +5,7 @@
 <pre>Checking visibility…</pre>
 <script type="module">
 import {create} from "./visibility.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 
@@ -44,15 +44,7 @@ async function run(device, open, n) {
   device.queue.writeBuffer(vertices, 0, new Uint32Array(n+1).fill(999));
   device.queue.writeBuffer(args, 0, new Uint32Array([0,1,0,0]));
 
-  const cases = {all:words, some:words.map(x => x%3),
-    last:words.map((_,i) => i+1 === n ? 0xffffffff : 0), none:new Uint32Array(n)};
-  for (const [name, flags] of Object.entries(cases)) {
-    progress(n, name, "compute");
-    device.queue.writeBuffer(mask, 0, flags);
-    const view = open({ids, mask, vertices, args});
-    // Both stores submit synchronously. Chain the draw on the same queue.
-    progress(n, name, "draw");
-    device.pushErrorScope("validation");
+  function draw() {
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({colorAttachments:[{
       view:image.createView(),loadOp:"clear",storeOp:"store",clearValue:[0,0,0,0]
@@ -67,9 +59,26 @@ async function run(device, open, n) {
     encoder.copyBufferToBuffer(vertices,0,out,4*n,4*(n+1));
     encoder.copyBufferToBuffer(args,0,out,4*(2*n+1),16);
     device.queue.submit([encoder.finish()]);
-    view.close();
+  }
+
+  const cases = {all:words, some:words.map(x => x%3),
+    last:words.map((_,i) => i+1 === n ? 0xffffffff : 0), none:new Uint32Array(n)};
+  for (const [name, flags] of Object.entries(cases)) {
+    progress(n, name, "compute");
+    device.queue.writeBuffer(mask, 0, flags);
+    const view = open({ids, mask, vertices, args});
+    // Both stores submit synchronously. Chain the draw on the same queue.
+    progress(n, name, "draw");
+    let validation;
+    device.pushErrorScope("validation");
+    try {
+      draw();
+    } finally {
+      validation = device.popErrorScope();
+      view.close();
+    }
     progress(n, name, "store receipts and draw validation");
-    const [v,a,error] = await Promise.all([view.results.vertices,view.results.args,device.popErrorScope()]);
+    const [v,a,error] = await Promise.all([view.results.vertices,view.results.args,validation]);
     if (error) throw error;
     check(v === vertices && a === args, "store receipts");
     progress(n, name, "map");
@@ -88,28 +97,25 @@ async function run(device, open, n) {
   for (const x of [ids,mask,vertices,args,image,out]) x.destroy();
 }
 const log = document.querySelector("pre");
-let device, adapterName;
+let adapterName;
 function progress(n, ...steps) {
   log.textContent = ["Checking", adapterName, n+" points", ...steps].join(" · ");
+}
+async function verify(device) {
+  const open = await create(device);
+  for (const n of [1,63,64,65,129,4097]) await run(device, open, n);
 }
 try {
   const adapter = await requestAdapter();
   adapterName = [adapter.info.vendor, adapter.info.architecture].join(" ").trim() || "WebGPU";
   log.textContent = "Checking "+adapterName+" · create device and compute pipelines";
-  device = await adapter.requestDevice();
-  const lost = device.lost.then(info => { throw Error("device lost ("+info.reason+"): "+info.message); });
-  await Promise.race([lost, (async () => {
-    device.pushErrorScope("validation");
-    const open = await create(device);
-    for (const n of [1,63,64,65,129,4097]) await run(device, open, n);
-    const error = await device.popErrorScope();
-    if (error) throw error;
-  })()]);
+  await checkDevice(adapter, device => {
+    const lost = device.lost.then(info => { throw Error("device lost ("+info.reason+"): "+info.message); });
+    return Promise.race([lost, verify(device)]);
+  });
   log.textContent = "PASS · "+adapterName+" · 24 indirect draws, reused storage and preserved arguments";
 } catch (e) {
   log.textContent = "FAIL\n"+log.textContent+"\n"+e.message;
-} finally {
-  device?.destroy();
 }
 </script>
 </html>

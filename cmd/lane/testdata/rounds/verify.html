@@ -7,12 +7,11 @@
 <pre>Running…</pre>
 <script type="module">
 import { create } from "./rounds.mjs";
-import { requestAdapter } from "../check-page.mjs";
-const status = document.querySelector("pre");
+import { checkDevice, requestAdapter } from "../check-page.mjs";
+
 function check(ok, message) { if (!ok) throw Error(message); }
-try {
-  const adapter = await requestAdapter();
-  const device = await adapter.requestDevice();
+
+async function verify(device) {
   const view = await create(device);
   const buffers = [];
   function words(...values) {
@@ -133,7 +132,12 @@ try {
   }
   v.close();
   for (const b of buffers) b.destroy();
-  device.destroy();
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  await checkDevice(adapter, verify);
   status.textContent = "PASS · two versions, nine scalar inputs across four passes, eight stores across two passes, direct and staged endpoints, indexed gather, scatter and compaction through 4097 words, late joins, missing input in pass 2";
 } catch (e) {
   status.textContent = "FAIL · " + e.message;

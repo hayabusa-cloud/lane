@@ -8,7 +8,7 @@
 <script type="module">
 import { create, plan } from "./particles.mjs";
 import { renderer, seed } from "./field.mjs";
-import { checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
+import { checkDevice, checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
 
 // Compare the GPU result with ordinary signed coordinate arithmetic.
 function move(p, x, y) {
@@ -149,12 +149,7 @@ async function controls(get, until, loseDevice) {
 const status = document.querySelector("pre");
 try {
   const adapter = await requestAdapter();
-  const device = await adapter.requestDevice();
-  device.pushErrorScope("validation");
-  await verify(device);
-  const error = await device.popErrorScope();
-  if (error) throw error;
-  device.destroy();
+  await checkDevice(adapter, verify);
   await checkPage(controls);
   await checkRedrawFailure("#reset");
   status.textContent = "PASS · 8,192 particles, five updates, rendered pixels, cursor, count, pause and restart";

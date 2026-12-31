@@ -5,12 +5,9 @@
 <pre>Checking shared field parameters…</pre>
 <script type="module">
 import {create} from "./parameters.mjs";
-import { requestAdapter } from "../check-page.mjs";
-const status = document.querySelector("pre");
-try {
-  const adapter = await requestAdapter();
-  const device = await adapter.requestDevice();
-  device.pushErrorScope("validation");
+import { checkDevice, requestAdapter } from "../check-page.mjs";
+
+async function verify(device) {
   const open = await create(device);
   for (const n of [1, 63, 64, 65, 4097]) {
     const x = Uint32Array.from({length:n}, (_,i) => i%3 ? i : 0);
@@ -98,10 +95,13 @@ try {
       for (const b of buffers) b.destroy();
     }
   }
-  const error = await device.popErrorScope();
-  if (error) throw error;
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  await checkDevice(adapter, verify);
   status.textContent = "PASS · two views, shared and disjoint uploads, signed zero, a CPU round trip, eight stores and readbacks through 4,097 words";
-  device.destroy();
 } catch (error) { status.textContent = "FAIL " + error.message; }
 </script>
 </html>

@@ -9,6 +9,29 @@ export async function requestAdapter() {
   return adapter;
 }
 
+// A final GPU error can arrive after the last assertion. Collect it before
+// releasing the device, including work issued outside compiled modules.
+export async function checkDevice(adapter, run) {
+  const device = await adapter.requestDevice();
+  let result, errors;
+  try {
+    device.pushErrorScope("internal");
+    device.pushErrorScope("out-of-memory");
+    device.pushErrorScope("validation");
+    try {
+      result = await run(device);
+    } finally {
+      errors = await Promise.all([device.popErrorScope(), device.popErrorScope(), device.popErrorScope()]);
+    }
+  } finally {
+    device.destroy();
+  }
+  for (const error of errors) if (error) throw error;
+  const info = await device.lost;
+  if (info.reason !== "destroyed") throw Error(info.message || "Unexpected device loss");
+  return result;
+}
+
 // Exercise the real controls without exposing test hooks in the examples.
 export async function checkPage(run) {
   const frame = document.createElement("iframe");

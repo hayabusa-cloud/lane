@@ -11,7 +11,7 @@ import { create, plan } from "./dashboard.mjs";
 import * as details from "./details.mjs";
 import * as pinned from "./pinned.mjs";
 import { histogram, samples } from "./histogram.mjs";
-import { checkPage, requestAdapter } from "./check-page.mjs";
+import { checkDevice, checkPage, requestAdapter } from "./check-page.mjs";
 const timing = new URLSearchParams(location.search).has("measure");
 
 // Handwritten baseline for one comparison, one four-byte copy and one map.
@@ -100,12 +100,7 @@ async function verify(device) {
 const status = document.querySelector("pre");
 try {
   const adapter = await requestAdapter();
-  const device = await adapter.requestDevice();
-  device.pushErrorScope("validation");
-  const checks = await verify(device);
-  const error = await device.popErrorScope();
-  if (error) throw error;
-  device.destroy();
+  const checks = await checkDevice(adapter, verify);
   if (!timing) {
     await checkPage(async (get, until, loseDevice) => {
       await until(() => !get("#next").disabled);

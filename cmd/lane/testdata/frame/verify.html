@@ -7,11 +7,9 @@
 <pre>Checking frame snapshots…</pre>
 <script type="module">
 import {create, timeline} from "./frame.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
-const status = document.querySelector("pre");
-let device;
-async function run(open, count, wrapped) {
+async function run(device, open, count, wrapped) {
   const label = (wrapped ? "wrapped" : "direct") + ", length " + count;
   function check(ok, revision, name) {
     if (!ok) throw Error(`${label}, revision ${revision}, wrong ${name}`);
@@ -87,18 +85,20 @@ async function run(open, count, wrapped) {
   for (const b of [data, other, score, copy, stored]) b.destroy();
 }
 
-try {
-  const adapter = await requestAdapter();
-  device = await adapter.requestDevice();
+async function verify(device) {
   const open = await create(device);
   for (const count of [1, 7, 65536]) {
-    for (const wrapped of [false, true]) await run(open, count, wrapped);
+    for (const wrapped of [false, true]) await run(device, open, count, wrapped);
   }
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await requestAdapter();
+  await checkDevice(adapter, verify);
   status.textContent = "PASS · 18 advances, CPU sums, stored scores and repeated confirmations after release";
 } catch (error) {
   status.textContent = "FAIL · " + error.message;
-} finally {
-  device?.destroy();
 }
 </script>
 </html>

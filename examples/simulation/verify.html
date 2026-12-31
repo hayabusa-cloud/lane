@@ -7,7 +7,7 @@
 import {create,timeline} from "./simulation.mjs";
 import {create as picking} from "../picking/picking.mjs";
 import {create as visibility} from "../visibility/visibility.mjs";
-import { requestAdapter } from "../check-page.mjs";
+import { checkDevice, requestAdapter } from "../check-page.mjs";
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 async function refused(p, reason) {
@@ -206,17 +206,17 @@ async function run(device, open, n) {
   }
   for (const b of [ids,velocity,speeds,out,...ring]) b.destroy();
 }
+
+async function verify(device) {
+  const open = await create(device);
+  for (const n of [1,63,64,65,4097,65539]) await run(device,open,n);
+}
+
 const log = document.querySelector("pre");
 try {
   const adapter = await requestAdapter();
-  const device = await adapter.requestDevice();
-  device.pushErrorScope("validation");
-  const open = await create(device);
-  for (const n of [1,63,64,65,4097,65539]) await run(device,open,n);
-  const error = await device.popErrorScope();
-  if (error) throw error;
+  await checkDevice(adapter, verify);
   log.textContent = "PASS · six lengths through 65,539, per-frame motion, scan, compaction, gather, scatter and a confirmed pick after an indirect redraw";
-  device.destroy();
 } catch(e) {log.textContent = "FAIL\n"+e.message;}
 </script>
 </html>

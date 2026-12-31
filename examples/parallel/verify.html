@@ -1,0 +1,121 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · parallel computation</title>
+<style>
+  body { max-width: 56rem; margin: 10vh auto; padding: 0 2rem; font: 18px/1.6 system-ui; color: #193242 }
+  h1 { font-size: clamp(2rem, 5vw, 3.3rem); letter-spacing: -.04em; line-height: 1.1 }
+  output { display: block; padding: 1rem; background: #e1f6ed; overflow-wrap: anywhere }
+  pre { font-size: .82rem; overflow-x: auto; line-height: 1.7 }
+</style>
+<a href="../">Dashboard</a>
+<h1>Parallel reduction</h1>
+<p>The CPU and GPU subtract adjacent pairs of words. An unpaired word moves
+to the next level unchanged. The first set of runs uses different inputs to
+check both GPU buffers. The last runs give both devices the same words,
+so their roots must agree even as the fields shrink.</p>
+<p>Each root is checked against an independent integer calculation. The GPU
+root then passes through two CPU callbacks before the final GPU write.</p>
+<output>Requesting a WebGPU device…</output>
+<pre></pre>
+<script type="module">
+import { create } from "./parallel.mjs";
+const status = document.querySelector("output");
+const log = document.querySelector("pre");
+const check = (ok, message) => { if (!ok) throw Error(message); };
+const word = n => BigInt.asUintN(32, n);
+function tree(a, lo = 0, n = a.length) {
+  if (n === 1) return a[lo];
+  const m = 2 ** Math.floor(Math.log2(n - 1));
+  return word(tree(a, lo, m) - tree(a, lo + m, n - m));
+}
+let device;
+try {
+  const adapter = await navigator.gpu.requestAdapter();
+  device = await adapter.requestDevice();
+  const name = adapter.info.architecture || "WebGPU";
+  status.textContent = "Checking "+name+" · create pipelines";
+  const errors = [];
+  device.addEventListener("uncapturederror", e => errors.push(e.error.message));
+  const view = await create(device);
+  const buffer = size => device.createBuffer({size,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+  async function read(b) {
+    const tmp = device.createBuffer({size: b.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(b, 0, tmp, 0, b.size);
+    device.queue.submit([enc.finish()]);
+    await tmp.mapAsync(GPUMapMode.READ);
+    const result = new Uint32Array(tmp.getMappedRange()).slice();
+    tmp.unmap();
+    tmp.destroy();
+    return result;
+  }
+  const lengths = [1, 2, 3, 7, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 65539, 262145];
+  const repeat = [4097, 65, 64, 7, 1];
+  const header = ["words", "CPU root", "GPU root", "final"].map(x => x.padStart(12)).join(" ") + "     target receipt\n";
+  async function verify(n, same) {
+    const progress = phase => { status.textContent = "Checking "+name+" · "+n+" words · "+phase; };
+    progress("submit");
+    const c = Uint32Array.from({length:n}, (_, i) => Math.imul(i + 19, 0x9e3779b1));
+    const d = same ? c : c.map(x => x ^ 12345);
+    const a = buffer(c.byteLength), b = buffer(d.byteLength), mapped = buffer(c.byteLength), target = buffer(4);
+    device.queue.writeBuffer(a, 0, c);
+    device.queue.writeBuffer(b, 0, d);
+    const inputs = {a, b, c, mapped, target};
+    const run = view(inputs);
+    const index = n - 1;
+    const probe = run.child("probe", {index});
+    inputs.target = null;
+    const cancel = n % 2 === 0;
+    progress(cancel ? "cancel receipt" : "store receipt");
+    if (cancel) {
+      check(run.cancel("target") && !run.cancel("target"), "receipt canceled twice");
+      await run.results.target.then(() => check(false, "canceled receipt delivered"),
+        e => check(e.name === "AbortError", "wrong rejection"));
+    } else check(await run.results.target === target, "unexpected destination");
+    const points = other => Array.from(c, (x, i) => word(BigInt(x) ** 2n + 1n + BigInt(other[i])));
+    const expected = points(d), root = tree(expected), final = word(4n * root + 3n);
+    const cpu = run.results.reference;
+    check(cpu === Number(same ? root : tree(points(c))), "CPU tree");
+    progress("reduction and probe");
+    const gpu = await run.results.root;
+    check(gpu === Number(root), "GPU tree");
+    if (same) check(cpu === gpu, "CPU and GPU disagree");
+    check(await probe.results.sample === Number(expected[index]), "point selection");
+    check(await run.results.final === Number(final), "two CPU returns");
+    await run.ready.commit;
+    const commit = run.child("commit");
+    check(commit.results.answer === Number(final), "readiness");
+    commit.close();
+    probe.close();
+    run.close();
+    progress("settlement");
+    check(await run.results.mapped === mapped, "field destination");
+    check(run.done instanceof Promise, "missing settlement");
+    await run.done;
+    progress("read destinations");
+    check((await read(target))[0] === Number(final), "delayed store");
+    check((await read(mapped)).every((x, i) => x === Number(expected[i])), "mapped field");
+    for (const x of [a, b, mapped, target]) x.destroy();
+    log.textContent += [n, cpu, gpu, final].map(x => String(x).padStart(12)).join(" ") +
+      "     " + (cancel ? "canceled" : "delivered") + "\n";
+  }
+  log.textContent = "Different inputs\n" + header;
+  for (const n of lengths) await verify(n, false);
+  log.textContent += "\nIdentical inputs\n" + header;
+  for (const n of repeat) await verify(n, true);
+  check(!errors.length, errors.join("\n"));
+  status.textContent = "Checking "+name+" · device release";
+  device.destroy();
+  const info = await device.lost;
+  check(info.reason === "destroyed", info.message || "unexpected device loss");
+  device = undefined;
+  status.textContent = "PASS · " + lengths.length + " lengths, 1 through 262,145 words · " +
+    repeat.length + " CPU/GPU comparisons · " + name;
+} catch (e) {
+  status.textContent = "FAIL · " + status.textContent + " · " + e.message;
+} finally {
+  device?.destroy();
+}
+</script>

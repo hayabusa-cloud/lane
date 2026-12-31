@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Browser checks</title>
+<style>pre { white-space: pre-wrap; overflow-wrap: anywhere }</style>
+<a href="./">Back to histograms</a>
+<pre>Checking WebGPU…</pre>
+<script type="module">
+import { create, plan } from "./dashboard.mjs";
+import * as details from "./details.mjs";
+import * as pinned from "./pinned.mjs";
+import { histogram, samples } from "./histogram.mjs";
+import { checkPage } from "./check-page.mjs";
+const timing = new URLSearchParams(location.search).has("measure");
+
+// Handwritten baseline for one comparison, one four-byte copy and one map.
+async function reference(device, pipeline, {left, right}) {
+  const output = device.createBuffer({size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC});
+  const staging = device.createBuffer({size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+  try {
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [left, right, output].map((buffer, binding) => ({binding, resource:{buffer}}))
+    }));
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(output, 0, staging, 0, 4);
+    device.queue.submit([encoder.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    return new DataView(staging.getMappedRange()).getUint32(0, true) === 1;
+  } finally {
+    if (staging.mapState === "mapped") staging.unmap();
+    staging.destroy();
+    output.destroy();
+  }
+}
+
+async function verify(device) {
+  const view = await create(device);
+  const pipeline = await device.createComputePipelineAsync({layout: "auto", compute: {
+    entryPoint: "above", module: device.createShaderModule({code: `
+      @group(0) @binding(0) var<storage,read> left: u32;
+      @group(0) @binding(1) var<storage,read> right: u32;
+      @group(0) @binding(2) var<storage,read_write> flag: u32;
+      @compute @workgroup_size(1) fn above() {
+        flag = 0u;
+        if (max(left, right) > 20u) { flag = 1u; }
+      }`})
+  }});
+  function word(n) {
+    const input = device.createBuffer({size:4, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+    device.queue.writeBuffer(input, 0, Uint32Array.of(n));
+    return input;
+  }
+  const pair = (a, b) => ({left:word(a), right:word(b)});
+  if (timing) {
+    const { measure } = await import("./measure.mjs");
+    return measure(device, view, peaks => reference(device, pipeline, peaks), [pair(20,19), pair(20,21)]);
+  }
+  const checked = [];
+  const factories = [view, await details.create(device), await pinned.create(device)];
+  for (const [a,b] of [[0,0],[20,20],[21,19],[20,21],[0,0xffffffff]]) {
+    const input = pair(a,b);
+    const want = Math.max(a,b)>20;
+    if (await reference(device, pipeline, input) !== want) throw Error("Bad reference");
+    for (const [i, open] of factories.entries()) {
+      const v = open(input);
+      const {alert,leftCount,rightCount} = v.results;
+      const press = v.child("press");
+      v.close();
+      if (await alert !== want || await press.results.inspect !== want) throw Error("Wrong flag");
+      if (i && (await leftCount !== a || await rightCount !== b)) throw Error("Wrong peaks");
+    }
+    input.left.destroy();
+    input.right.destroy();
+    checked.push([a,b].join(", ") + " → " + want);
+  }
+  const draw = await histogram(device);
+  const a = draw(document.createElement("canvas"), samples(7), view);
+  const b = draw(document.createElement("canvas"), samples(8), view);
+  const first = a.child("press");
+  a.cancel("alert");
+  const canceled = await a.results.alert.catch(error => error.name);
+  const latest = await b.results.alert;
+  const second = a.child("press");
+  a.close();
+  if (canceled !== "AbortError" || latest !== true ||
+      await first.results.inspect !== false || await second.results.inspect !== false) {
+    throw new Error("Wrong view or settlement");
+  }
+  b.close();
+  checked.push("Two histograms, canceled alert, two presses on view 7");
+  return checked;
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw new Error("WebGPU unavailable");
+  const device = await adapter.requestDevice();
+  device.pushErrorScope("validation");
+  const checks = await verify(device);
+  const error = await device.popErrorScope();
+  if (error) throw error;
+  device.destroy();
+  if (!timing) {
+    await checkPage(async (get, until, loseDevice) => {
+      await until(() => !get("#next").disabled);
+      const modes = get(".modes").children;
+      for (const [index, bytes, on, trace] of [[0,4,"GPU",plan], [1,8,"CPU",details.plan], [2,12,"GPU",pinned.plan]]) {
+        modes[index].click();
+        await until(() => get(".chart:last-child .high") &&
+          (index===0 || get(".chart:last-child .axis span:last-child b").textContent));
+        if (!get("#bytes").textContent.startsWith(bytes+" ") || !get("#place").textContent.startsWith(on) ||
+            get("pre").textContent !== trace || !trace.includes("read back "+bytes+" bytes")) throw Error("Wrong plan");
+        if (index>0 && !get(".chart:last-child .axis span:last-child b").textContent.includes("21")) throw Error("Missing peak");
+        const chart = get(".chart");
+        modes[index].click();
+        if (chart !== get(".chart")) throw Error("Active mode recreated the view");
+      }
+      // A fresh program starts both views. Retire the first chart before
+      // the readback can publish its result to the click handler.
+      get(".chart:last-child").click();
+      await until(() => get("output").value === "Picked view 8 · Above 20");
+      modes[0].click();
+      get(".chart").click();
+      if (get("output").value !== "Reading view 7…") throw Error("Previous alert shown for a new press");
+      get("#next").click();
+      modes[1].click();
+      await until(() => get("output").value === "Picked view 7 · 20 or below");
+      if (get(".chart strong").textContent !== "View 8" || get("pre").textContent !== details.plan) {
+        throw Error("The old click changed the active chart or plan");
+      }
+      await loseDevice();
+      modes[2].click();
+      if (get(".chart") || !get("#next").disabled || get("pre").textContent !== pinned.plan) {
+        throw Error("Expected only plan selection after device loss");
+      }
+    });
+    checks.push("Dashboard controls across view replacement");
+    await checkPage(async (get, until) => {
+      await until(() => !get("#next").disabled);
+      const {device} = get("canvas").getContext("webgpu").getConfiguration();
+      const create = device.createBuffer.bind(device);
+      const live = new Set();
+      const message = "Chart allocation failed";
+      // Fail the last acquisition while the first three buffers are live.
+      device.createBuffer = descriptor => {
+        if (live.size === 3) throw Error(message);
+        const buffer = create(descriptor);
+        const destroy = buffer.destroy.bind(buffer);
+        live.add(buffer);
+        buffer.destroy = () => { live.delete(buffer); destroy(); };
+        return buffer;
+      };
+      try {
+        get("#next").click();
+      } finally {
+        delete device.createBuffer;
+      }
+      if (live.size) throw Error(`Chart left ${live.size} buffers live`);
+      if (get("output").value !== message || get(".chart") || !get("#next").disabled) {
+        throw Error("Chart failure did not stop the dashboard");
+      }
+      get(".modes").children[1].click();
+      if (get("pre").textContent !== details.plan || get(".chart") || get("output").value !== message) {
+        throw Error("Expected only plan selection after chart failure");
+      }
+    });
+    checks.push("Partial chart allocation and plan access after failure");
+    await checkPage(async (get, until) => {
+      await until(() => !get("#next").disabled);
+      const {device} = get("canvas").getContext("webgpu").getConfiguration();
+      // Incompatible usage flags report a device error outside any lane operation.
+      const reported = new Promise(resolve => {
+        device.addEventListener("uncapturederror", resolve, {once:true});
+      });
+      const invalid = device.createBuffer({size:4, usage:GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE});
+      // Flush pending work on this otherwise idle page.
+      await device.queue.onSubmittedWorkDone();
+      const {error} = await reported;
+      invalid.destroy();
+      if (!get("#next").disabled || get(".chart") || get("output").value !== error.message) {
+        throw Error("Dashboard ignored a device error");
+      }
+      await device.lost;
+      if (get("output").value !== error.message) throw Error("Device loss replaced the original error");
+    });
+    checks.push("Uncaptured device error and cleanup");
+  }
+  status.textContent = ["PASS", adapter.info.vendor, adapter.info.architecture, ...checks].join("\n");
+} catch (error) {
+  status.textContent = "FAIL\n" + error.message;
+}
+</script>
+</html>

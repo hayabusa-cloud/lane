@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>lane · Indirect drawing</title>
+<pre>Checking visibility…</pre>
+<script type="module">
+import {create} from "./visibility.mjs";
+
+function check(ok, message) { if (!ok) throw new Error(message); }
+
+async function run(device, open, n) {
+  progress(n, "render pipeline");
+  const module = device.createShaderModule({code:`
+    struct Point {
+      @builtin(position) position: vec4f,
+      @location(0) @interpolate(flat) id: u32,
+    }
+    @vertex fn point(@location(0) id: u32, @builtin(vertex_index) i: u32) -> Point {
+      let x = (2.0 * f32(i) + 1.0) / ${n}.0 - 1.0;
+      return Point(vec4f(x, 0.0, 0.0, 1.0), id);
+    }
+    @fragment fn pixel(p: Point) -> @location(0) u32 { return p.id; }
+  `});
+  const pipeline = await device.createRenderPipelineAsync({
+    layout:"auto", primitive:{topology:"point-list"},
+    vertex:{module,entryPoint:"point",buffers:[{
+      arrayStride:4,attributes:[{format:"uint32",offset:0,shaderLocation:0}]
+    }]},
+    fragment:{module,entryPoint:"pixel",targets:[{format:"r32uint"}]}
+  });
+  const {STORAGE,COPY_DST,COPY_SRC,VERTEX,INDIRECT,MAP_READ} = GPUBufferUsage;
+  function storage(words, usage = 0) {
+    return device.createBuffer({size:4*words, usage:STORAGE | COPY_DST | usage});
+  }
+  const ids = storage(n), mask = storage(n);
+  const vertices = storage(n+1, VERTEX | COPY_SRC);
+  const args = storage(4, INDIRECT | COPY_SRC);
+  const image = device.createTexture({size:[n,1],format:"r32uint",
+    usage:GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+  const out = device.createBuffer({size:4*(2*n+5),usage:COPY_DST | MAP_READ});
+  const words = Uint32Array.from({length:n}, (_,i) => 100+i);
+  device.queue.writeBuffer(ids, 0, words);
+  device.queue.writeBuffer(vertices, 0, new Uint32Array(n+1).fill(999));
+  device.queue.writeBuffer(args, 0, new Uint32Array([0,1,0,0]));
+
+  const cases = {all:words, some:words.map(x => x%3),
+    last:words.map((_,i) => i+1 === n ? 0xffffffff : 0), none:new Uint32Array(n)};
+  for (const [name, flags] of Object.entries(cases)) {
+    progress(n, name, "compute");
+    device.queue.writeBuffer(mask, 0, flags);
+    const view = open({ids, mask, vertices, args});
+    // Both stores submit synchronously. Chain the draw on the same queue.
+    progress(n, name, "draw");
+    device.pushErrorScope("validation");
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({colorAttachments:[{
+      view:image.createView(),loadOp:"clear",storeOp:"store",clearValue:[0,0,0,0]
+    }]});
+    pass.setPipeline(pipeline);
+    pass.setVertexBuffer(0,vertices);
+    pass.drawIndirect(args, 0);
+    pass.end();
+
+    // Inspection only. A renderer can stop after submitting the draw.
+    encoder.copyTextureToBuffer({texture:image}, {buffer:out}, [n,1]);
+    encoder.copyBufferToBuffer(vertices,0,out,4*n,4*(n+1));
+    encoder.copyBufferToBuffer(args,0,out,4*(2*n+1),16);
+    device.queue.submit([encoder.finish()]);
+    view.close();
+    progress(n, name, "store receipts and draw validation");
+    const [v,a,error] = await Promise.all([view.results.vertices,view.results.args,device.popErrorScope()]);
+    if (error) throw error;
+    check(v === vertices && a === args, "store receipts");
+    progress(n, name, "map");
+    await out.mapAsync(GPUMapMode.READ);
+    progress(n, name, "compare");
+    const got = new Uint32Array(out.getMappedRange());
+    const expected = words.filter((_,i) => flags[i]);
+    for (let i=0; i<n; i++) {
+      check(got[i] === (expected[i] ?? 0), "pixel "+i);
+      check(got[n+i] === (expected[i] ?? 0), "stale vertex "+i);
+    }
+    check(got[2*n] === 999, "write past logical length");
+    check(got.slice(-4).join() === [expected.length,1,0,0].join(), "draw arguments");
+    out.unmap();
+  }
+  for (const x of [ids,mask,vertices,args,image,out]) x.destroy();
+}
+const log = document.querySelector("pre");
+let device, adapterName;
+function progress(n, ...steps) {
+  log.textContent = ["Checking", adapterName, n+" points", ...steps].join(" · ");
+}
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("WebGPU unavailable");
+  adapterName = [adapter.info.vendor, adapter.info.architecture].join(" ").trim() || "WebGPU";
+  log.textContent = "Checking "+adapterName+" · create device and compute pipelines";
+  device = await adapter.requestDevice();
+  const lost = device.lost.then(info => { throw Error("device lost ("+info.reason+"): "+info.message); });
+  await Promise.race([lost, (async () => {
+    device.pushErrorScope("validation");
+    const open = await create(device);
+    for (const n of [1,63,64,65,129,4097]) await run(device, open, n);
+    const error = await device.popErrorScope();
+    if (error) throw error;
+  })()]);
+  log.textContent = "PASS · "+adapterName+" · 24 indirect draws, reused storage and preserved arguments";
+} catch (e) {
+  log.textContent = "FAIL\n"+log.textContent+"\n"+e.message;
+} finally {
+  device?.destroy();
+}
+</script>
+</html>

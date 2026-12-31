@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Latency monitor</title>
+<link rel="stylesheet" href="/site.css">
+<style>
+  .modes { gap:2px; padding:3px; background:var(--wash); border:1px solid var(--line); border-radius:6px }
+  .modes button { background:none; color:var(--muted); padding:6px 13px }
+  .modes [aria-pressed=true] { background:white; color:var(--teal); border-color:var(--line) }
+  .charts { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+  .chart { display:block; padding:20px 22px; color:var(--ink); text-align:left; font-weight:500; min-width:0 }
+  .chart[aria-pressed=true] { border-color:var(--teal); box-shadow:inset 0 0 0 1px var(--teal) }
+  #place { color:var(--teal) }
+  .alert { font-size:.84rem; color:var(--teal) }
+  .high { color:var(--amber) }
+  .plot { display:block; position:relative; margin:18px 0 8px 28px; border-bottom:1px solid var(--line);
+    background:repeating-linear-gradient(to top,transparent 0 calc(25% - 1px),#e6edf0 calc(25% - 1px) 25%) }
+  .line { position:absolute; top:37.5%; left:0; right:0; border-top:1px dashed #c37621 }
+  .line::before { content:"20"; position:absolute; left:-26px; top:-10px; color:var(--amber); font:13px var(--mono) }
+  .axis { display:flex; justify-content:space-around; padding-left:28px; color:var(--muted); font:13px/1.5 var(--mono) }
+  .axis b { color:var(--ink) }
+  .axis span::before { content:""; display:inline-block; width:8px; height:8px; background:var(--blue); margin-right:8px }
+  .axis span+span::before { background:var(--navy) }
+  @media(max-width:790px) {
+    .modes { order:1; width:100%; flex-wrap:nowrap }
+    .modes button { flex:1; padding:7px 3px; font-size:.83rem }
+  }
+  @media(max-width:700px) {
+    .charts { grid-template-columns:1fr; gap:12px }
+    .chart { padding:13px 16px }
+    .plot { margin-top:10px }
+    .plot canvas { max-height:128px }
+  }
+</style>
+<nav aria-label="Examples">
+  <a class="brand" href="/" aria-label="lane home">lane</a>
+  <a href="/" aria-current="page">Analytics</a>
+  <a href="/particles/">Particles</a>
+  <a href="/picking/">Picking</a>
+  <span class="device">WebGPU</span>
+</nav>
+<main>
+<header>
+  <h1>Latency monitor</h1>
+  <div class="row modes" role="group" aria-label="Compiled programs">
+    <button disabled aria-pressed="true">Alert only</button>
+    <button disabled aria-pressed="false">Show peaks</button>
+    <button disabled aria-pressed="false">Pin to GPU</button>
+  </div>
+  <button id="next" data-gpu disabled>New view +</button>
+</header>
+<section class="charts" aria-label="Latency histograms. Alert above 20 requests per bin."></section>
+<template>
+  <button class="chart panel" aria-pressed="false">
+    <span class="bar"><strong></strong><span class="alert">Reading peaks…</span></span>
+    <span class="plot"><canvas width="800" height="300"></canvas><span class="line"></span></span>
+    <span class="axis"><span>0–8 ms <b></b></span><span>8–16 ms <b></b></span></span>
+  </button>
+</template>
+<div class="bar readout">
+  <output>Starting WebGPU…</output>
+  <span class="metric"><b id="place"></b> comparison · <span id="bytes"></span></span>
+</div>
+<footer>
+  <details>
+    <summary>Execution plan</summary>
+    <p id="why"></p>
+    <pre></pre>
+  </details>
+  <a href="./verify.html">Browser checks ↗</a>
+</footer>
+</main>
+<script type="module">
+import { connect, signal, stop } from "./preview.mjs";
+import { histogram, samples } from "./histogram.mjs";
+import * as summary from "./dashboard.mjs";
+import * as details from "./details.mjs";
+import * as pinned from "./pinned.mjs";
+
+const get = selector => document.querySelector(selector);
+const modes = [...document.querySelectorAll(".modes button")];
+const output = get("output");
+const charts = get(".charts");
+const label = high => high ? "Above 20" : "20 or below";
+
+// Each button selects a precompiled declaration with the same alert.
+const programs = [
+  {module:summary, place:"GPU", bytes:4,
+    why:"The GPU returns one flag. The alert and every click share it."},
+  {module:details, place:"CPU", bytes:8,
+    why:"Both peaks come back for display, so the CPU can compare them locally."},
+  {module:pinned, place:"GPU (pinned)", bytes:12,
+    why:"OnGPU2 keeps the comparison on the GPU. The CPU receives both peaks and the flag."}
+];
+
+let selected, drawViews;
+function choose(i) {
+  if (selected === i) return;
+  selected = i;
+  modes.forEach((button, n) => button.setAttribute("aria-pressed", n === i));
+  const program = programs[i];
+  get("pre").textContent = program.module.plan;
+  get("#place").textContent = program.place;
+  get("#bytes").textContent = program.bytes + " bytes per view";
+  get("#why").textContent = program.why;
+  drawViews?.(i);
+}
+
+// The plans are static. Only the charts and New view require a device.
+signal.addEventListener("abort", () => {
+  drawViews = undefined;
+  charts.replaceChildren();
+  for (const button of modes) button.disabled = false;
+}, {once:true});
+
+async function start(device) {
+  const draw = await histogram(device);
+  const handlers = [];
+  for (const program of programs) handlers.push(await program.module.create(device));
+  if (signal.aborted) return;
+  let serial = 7, open, pending;
+  const views = [];
+  signal.addEventListener("abort", () => {
+    pending?.cancel("inspect");
+    for (const view of views) view.close();
+  }, {once:true});
+  function append(number) {
+    const button = get("template").content.firstElementChild.cloneNode(true);
+    const find = selector => button.querySelector(selector);
+    find("strong").textContent = "View " + number;
+    charts.append(button);
+    const view = draw(find("canvas"), samples(number), open);
+    views.push(view);
+    const {alert, leftCount, rightCount} = view.results;
+    alert.then(high => {
+      find(".alert").textContent = label(high);
+      find(".alert").classList.toggle("high", high);
+    }).catch(stop);
+    if (leftCount) {
+      Promise.all([leftCount, rightCount]).then(([left, right]) => {
+        find(".axis span:first-child b").textContent = "· " + left;
+        find(".axis span:last-child b").textContent = "· " + right;
+      }).catch(stop);
+    }
+    button.onclick = () => {
+      pending?.cancel("inspect");
+      const press = view.child("press");
+      pending = press;
+      press.close();
+      output.value = "Reading view " + number + "…";
+      for (const chart of charts.children) chart.setAttribute("aria-pressed", chart === button);
+      press.results.inspect.then(high => {
+        if (drawViews && pending === press) output.value = "Picked view " + number + " · " + label(high);
+      }).catch(error => { if (error.name !== "AbortError") stop(error); });
+    };
+  }
+  function fillCharts() {
+    try {
+      while (views.length < 2) append(serial + views.length);
+    } catch (error) { stop(error); }
+  }
+  drawViews = i => {
+    for (const view of views.splice(0)) view.close();
+    charts.replaceChildren();
+    open = handlers[i];
+    fillCharts();
+  };
+  drawViews(selected);
+  if (signal.aborted) return;
+  output.value = "Select a chart, then add a view.";
+  get("#next").disabled = false;
+  get("#next").addEventListener("click", () => {
+    views.shift().close();
+    charts.firstElementChild.remove();
+    serial++;
+    fillCharts();
+  }, {signal});
+}
+
+choose(0);
+modes.forEach((button, i) => {
+  button.disabled = false;
+  button.onclick = () => choose(i);
+});
+try {
+  const device = await connect();
+  await start(device);
+} catch (error) { stop(error); }
+</script>
+</html>

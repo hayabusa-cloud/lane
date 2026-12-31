@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · joint admission</title>
+<a href="../">Dashboard</a>
+<pre>Checking selection endpoints…</pre>
+<script type="module">
+import { create } from "./requirements.mjs";
+
+const status = document.querySelector("pre");
+function check(ok, message) { if (!ok) throw Error(message); }
+let device;
+try {
+  device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const select = await create(device);
+  function open(x, y) {
+    const ids = device.createBuffer({size:8, usage:GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+    device.queue.writeBuffer(ids, 0, new Uint32Array([x, y]));
+    const view = select({ids, start:0, labels:new Uint32Array([x + y])});
+    const probe = view.child("probe", {end:1});
+    view.close();
+    check(view.cancel("preview"), "missing preview");
+    view.results.legend.fill(0);
+    let early = false;
+    try {
+      probe.child("confirm", {get repeatKey() { throw Error("read early input"); }});
+    } catch (e) {
+      early = e.message.includes("not ready");
+    }
+    check(early, "early admission");
+    return {probe, ids, x, y};
+  }
+  const first = open(7, 11), second = open(0, 2);
+  for (const {probe, ids, x, y} of [second, first]) {
+    await probe.ready.confirm;
+    check(await probe.results.preview === y, "wrong preview");
+    for (const repeatKey of [false, true]) {
+      const r = probe.child("confirm", {repeatKey}).results;
+      check(r.start === x && r.end === y && r.repeat === repeatKey, "wrong endpoint");
+      check(r.labels[0] === x + y, "shared mutable snapshot");
+      r.labels.fill(0);
+    }
+    probe.close();
+    ids.destroy();
+  }
+  status.textContent = "PASS · two views, independent endpoints, canceled preview and repeated confirmation";
+} catch (e) {
+  status.textContent = "FAIL · " + e.message;
+} finally {
+  device?.destroy();
+}
+</script>

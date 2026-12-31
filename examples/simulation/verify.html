@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>lane · Simulation checks</title>
+<pre>Checking a simulation step…</pre>
+<script type="module">
+import {create,timeline} from "./simulation.mjs";
+import {create as picking} from "../picking/picking.mjs";
+import {create as visibility} from "../visibility/visibility.mjs";
+
+function check(ok, message) { if (!ok) throw new Error(message); }
+async function refused(p, reason) {
+  try { await p; } catch (e) {
+    if (e.message.includes(reason)) return;
+    throw e;
+  }
+  throw new Error("accepted "+reason);
+}
+
+// Compact position words and draw without bringing the vertex count
+// back to the CPU. The same queue orders both draws and both probes.
+async function checkRender(device, displayed, current) {
+  const [pick, visible] = await Promise.all([picking(device), visibility(device)]);
+  const shader = device.createShaderModule({code:`
+    @vertex fn vertex(@location(0) x:f32) -> @builtin(position) vec4f {
+      return vec4f(2.0*x-1.0, 0.0, 0.0, 1.0);
+    }
+    @fragment fn fragment() -> @location(0) u32 { return 713u; }
+  `});
+  const pipeline = await device.createRenderPipelineAsync({
+    layout:"auto", primitive:{topology:"point-list"},
+    vertex:{module:shader,entryPoint:"vertex",buffers:[{
+      arrayStride:4,attributes:[{format:"float32",offset:0,shaderLocation:0}]
+    }]},
+    fragment:{module:shader,entryPoint:"fragment",targets:[{format:"r32uint"}]}
+  });
+  const ids = device.createTexture({size:[3,1],format:"r32uint",
+    usage:GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+  const {STORAGE,COPY_DST,VERTEX,INDIRECT} = GPUBufferUsage;
+  const mask = device.createBuffer({size:displayed.size, usage:STORAGE | COPY_DST});
+  device.queue.writeBuffer(mask,0,Uint32Array.of(1)); // Show only the first object.
+  const attachment = ids.createView();
+  const jobs = [];
+  function draw(positions) {
+    const vertices = device.createBuffer({size:positions.size, usage:STORAGE | VERTEX});
+    const args = device.createBuffer({size:16, usage:STORAGE | INDIRECT | COPY_DST});
+    device.queue.writeBuffer(args,0,Uint32Array.of(0,1,0,0));
+    const batch = visible({ids:positions, mask, vertices, args});
+    jobs.push(Promise.all([batch.results.vertices,batch.results.args]).finally(() => {
+      vertices.destroy();
+      args.destroy();
+    }));
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({colorAttachments:[{
+      view:attachment,loadOp:"clear",storeOp:"store",clearValue:[0,0,0,0]
+    }]});
+    pass.setPipeline(pipeline);
+    pass.setVertexBuffer(0,vertices);
+    pass.drawIndirect(args,0);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    const view = pick({ids});
+    const probe = view.child("probe",{x:1,y:0});
+    view.close();
+    return probe;
+  }
+  const before = draw(displayed);
+  const canceled = before.results.preview.catch(e => e.name);
+  before.cancel("preview");
+  const after = draw(current);
+  ids.destroy();
+  mask.destroy();
+  const [pixel,error] = await Promise.all([after.results.preview, canceled, before.ready.confirm, ...jobs]);
+  check(error === "AbortError" && pixel === 0, "redraw should clear the old pixel");
+  check(before.child("confirm").results.id === 713, "selection lost its displayed revision");
+}
+
+async function run(device, open, n) {
+  const storage = data => {
+    const b = device.createBuffer({size:data.byteLength,
+      usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX});
+    device.queue.writeBuffer(b, 0, data);
+    return b;
+  };
+  const address = Uint32Array.from({length:n}, (_,i) => i%11 === 1 ? n : Math.floor((n-1-i)/2));
+  const words = Uint32Array.from({length:n}, (_,i) => i+1);
+  const ids = storage(words), velocity = storage(new Float32Array([4]));
+  const rates = Float32Array.from(words, (x,i) => i === n-1 ? 0.5 : (2-x%5)*0.25);
+  const speeds = storage(rates);
+  const start = new Float32Array(n);
+  start[n-1] = 1.25;
+  const ring = [storage(start),storage(new Float32Array(n))];
+  const inputs = {ids, velocity, speeds, address, dt:0.5, width:n};
+  const state = timeline(open, {positions:ring, tick:0});
+  await refused(state.advance(0,{...inputs,dt:NaN}),"finite");
+  check(!state.revision, "failed admission committed");
+  if (n === 1) {
+    const invalid = storage(new Float32Array(2));
+    await refused(Promise.resolve().then(() => timeline(open,{positions:[ring[0],invalid],tick:0})),"distinct");
+    await refused(Promise.resolve().then(() => open({positions:ring[0],tick:0, ...inputs, moved:invalid})),"extent");
+    invalid.destroy();
+  }
+  const pending = state.advance(0,inputs);
+  await refused(state.advance(0,inputs),"busy");
+  const first = await pending;
+  await refused(state.advance(1,inputs),"free");
+  const r = first.view.results;
+  check(first.revision === 1 && r.time === 1 && await r.moved === ring[1], "first publish");
+  check(r.component === 0.625 && await r.distance === 2 && await r.corrected === 0.5, "float32 path");
+  const count = await r.visibleCount;
+  check(count === Math.ceil(n/2), "visible count");
+  await first.view.ready.draw;
+  const draw = first.view.child("draw",{index:count-1});
+  check(draw.results.instances === count && await draw.results.selected === 2*count-1, "selected visible ID");
+  draw.close();
+  const [ranks,packed,lookup,maxima] = await Promise.all([r.ranks,r.packed,r.lookup,r.maxima]);
+  const want = new Uint32Array(n);
+  for (let i=0; i<n; i++) {
+    if (address[i] < n) want[address[i]] = Math.max(want[address[i]],words[i]);
+  }
+  for (let i=0; i<n; i++) {
+    check(ranks[i] === (i>>1)+1 && packed[i] === (i*2<n ? i*2+1 : 0), "scan or compact at "+i);
+    check(lookup[i] === (words[address[i]] ?? 0) && maxima[i] === want[i], "gather or scatter at "+i);
+  }
+  if (n === 65 || n === 65539) {
+    const extra = new Uint32Array(n+1).fill(999);
+    const prefix = storage(extra), ordered = storage(extra);
+    const sink = first.view.child("export",{prefix,ordered});
+    const receipt = await Promise.all([sink.results.prefix,sink.results.ordered]);
+    check(receipt[0] === prefix && receipt[1] === ordered, "collective receipts");
+    sink.close();
+    const size = extra.byteLength;
+    const both = device.createBuffer({size:2*size,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    const copy = device.createCommandEncoder();
+    copy.copyBufferToBuffer(prefix,0,both,0,size);
+    copy.copyBufferToBuffer(ordered,0,both,size,size);
+    device.queue.submit([copy.finish()]);
+    await both.mapAsync(GPUMapMode.READ);
+    const data = new Uint32Array(both.getMappedRange());
+    check(ranks.every((r,i) => data[i] === r) && lookup.every((v,i) => data[n+1+i] === v), "direct store differs");
+    check(data[n] === 999 && data[2*n+1] === 999, "collective overran destination");
+    both.unmap();
+    for (const b of [prefix,ordered,both]) b.destroy();
+  }
+  const pick = first.view.child("pick",{x:n-1,y:0});
+  const probe = first.view.child("probe",{index:n-1});
+  const canceled = probe.results.preview.catch(e => e.name);
+  check(probe.cancel("preview"), "preview was not pending");
+  first.release();
+  first.release();
+  // Exercise both an equal time step and a changed one. The earlier
+  // observation belongs to its own frame in either case.
+  const dt = n === 65 ? 1 : inputs.dt;
+  const revised = address.slice();
+  revised[n-1] = n+1;
+  const second = await state.advance(1,{...inputs,dt,address:revised});
+  check(second.view.results.maxAddress === n+1 && r.maxAddress === (n === 1 ? 0 : n), "address ranges across frames");
+  check((await second.view.results.lookup)[n-1] === 0, "edited gather address");
+  check(second.view.results.component === 2.5*dt*dt && r.component === 0.625, "matrix component across frames");
+  check(await pick.results.id === n, "late pick");
+  check(state.snapshot().positions === ring[0] && state.snapshot().tick === 2, "wrong buffer");
+  await refused(state.advance(0,inputs),"stale");
+  const out = device.createBuffer({size:n*4,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(ring[0],0,out,0,n*4);
+  device.queue.submit([encoder.finish()]);
+  await out.mapAsync(GPUMapMode.READ);
+  check(new Float32Array(out.getMappedRange()).every((x,i) =>
+    x === start[i] + rates[i]*inputs.dt + rates[i]*dt), "wrong position or time step");
+  out.unmap();
+  // Only open the confirmation once the selected slot has been overwritten.
+  check(await canceled === "AbortError", "preview still delivered");
+  await probe.ready.confirm;
+  const saved = probe.child("confirm").results;
+  check(saved.x === start[n-1] && saved.tick === 0, "confirmation used a later position");
+  probe.close();
+  await second.view.done;
+  check(await second.view.results.corrected === dt, "second float32 path");
+  second.release();
+  if (n === 65) {
+    // Retire the two-slot timeline. The retained vertex is at x = 0.375.
+    ring.push(storage(new Float32Array(n)));
+    const play = timeline(open, {positions:ring, tick:2});
+    const display = play.retain(0);
+    async function step(revision) {
+      const frame = await play.advance(revision, inputs);
+      await frame.view.done;
+      return frame;
+    }
+    (await step(0)).release();
+    const held = await step(1);
+    const next = play.whenReady();
+    await refused(play.advance(2,inputs), "free");
+    held.release();
+    const latest = await step(await next);
+    check(display.bindings.tick === 2 && play.snapshot().tick === 5, "display and simulation ticks");
+    await checkRender(device, display.bindings.positions, play.snapshot().positions);
+    // The latest frame still owns both other slots.
+    const reusable = play.whenReady();
+    display.release();
+    const resumed = await step(await reusable);
+    check(await resumed.view.results.moved === ring[0], "released display slot");
+    latest.release();
+    resumed.release();
+  }
+  for (const b of [ids,velocity,speeds,out,...ring]) b.destroy();
+}
+const log = document.querySelector("pre");
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  const device = await adapter.requestDevice();
+  device.pushErrorScope("validation");
+  const open = await create(device);
+  for (const n of [1,63,64,65,4097,65539]) await run(device,open,n);
+  const error = await device.popErrorScope();
+  if (error) throw error;
+  log.textContent = "PASS · six lengths through 65,539, per-frame motion, scan, compaction, gather, scatter and a confirmed pick after an indirect redraw";
+  device.destroy();
+} catch(e) {log.textContent = "FAIL\n"+e.message;}
+</script>
+</html>

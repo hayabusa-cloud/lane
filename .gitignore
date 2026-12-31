@@ -1,7 +1,5 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
+# Go binaries and plugins
+/lane
 *.exe
 *.exe~
 *.dll
@@ -19,16 +17,12 @@ coverage.xml
 *.coverprofile
 profile.cov
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
+# Local Go workspace
 go.work
 go.work.sum
 
-# env file
-.env
+# Default output of lane build
+/lane.mjs
 
-# Editor/IDE
-# .idea/
-# .vscode/
+# Local environment
+.env

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Stereo voxel inspection</title>
+<style>
+body { background:#112339; color:#f3ecd7; margin:8vh auto; width:min(90%,52rem); font:17px/1.6 system-ui }
+h1 { font-size:1.8rem; letter-spacing:-.03em }
+main { display:flex; gap:1rem }
+figure { margin:0; flex:1; min-width:0 }
+canvas { width:100%; border-radius:6px }
+pre { white-space:pre-wrap; color:#88e2cb }
+</style>
+<h1>Stereo voxel inspection</h1>
+<p>The gold cell belongs to the middle slice. A selection requires both eyes and the volume to identify the same cell in the same revision.</p>
+<main>
+<figure><canvas width="256" height="160"></canvas><figcaption>Left eye</figcaption></figure>
+<figure><canvas width="256" height="160"></canvas><figcaption>Right eye</figcaption></figure>
+</main>
+<pre>Checking selections…</pre>
+<script type="module">
+import {create} from "./inspection.mjs";
+
+function check(ok, message) { if (!ok) throw new Error(message); }
+
+// Draw an exploded volume with two parallel cameras. The color and
+// integer ID attachments share a single depth test in each eye.
+async function renderer(device) {
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const module = device.createShaderModule({code:`
+    struct Vertex {
+      @builtin(position) position: vec4f,
+      @location(0) color: vec3f,
+      @location(1) @interpolate(flat) id: u32,
+    }
+    @vertex fn cell(@location(0) id: u32, @builtin(vertex_index) i: u32,
+                    @builtin(instance_index) index: u32) -> Vertex {
+      let corner = array(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),
+                         vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[i%6u];
+      let xy = vec2f(f32(index%5u)-2.0, f32(index/5u%3u)-1.0);
+      let z = f32(index/15u);
+      let eye = select(-0.125, 0.125, i>=6u);
+      let center = xy*vec2f(0.34,0.52) + vec2f(eye,0);
+      let w = 1.0 + 0.35*z;
+      let clip = vec4f(center+corner*vec2f(0.14,0.21), 0.4*z, w);
+      let color = array(vec3f(0.12,0.56,0.51),vec3f(0.17,0.36,0.62),vec3f(0.18,0.23,0.37))[index/15u];
+      return Vertex(clip,select(color,vec3f(1,0.68,0.18),index==22u),id);
+    }
+    struct Pixel { @location(0) color: vec4f, @location(1) id: u32 }
+    @fragment fn shade(v: Vertex) -> Pixel {
+      if v.id == 0u { discard; }
+      return Pixel(vec4f(v.color,1),v.id);
+    }`});
+  const pipeline = await device.createRenderPipelineAsync({
+    layout:"auto",
+    vertex:{module,entryPoint:"cell",buffers:[{arrayStride:4,stepMode:"instance",
+            attributes:[{shaderLocation:0,offset:0,format:"uint32"}]}]},
+    fragment:{module,entryPoint:"shade",targets:[{format},{format:"r32uint"}]},
+    depthStencil:{format:"depth24plus",depthWriteEnabled:true,depthCompare:"less"}
+  });
+  const contexts = Array.from(document.querySelectorAll("canvas"), c => c.getContext("webgpu"));
+  for (const context of contexts) context.configure({device,format});
+  const open = await create(device);
+  return revision => {
+    const ids = Uint32Array.from({length:45}, (_,i) =>
+      (i >= 15 || i%5 === 0 || i%5 === 4) ? 100*revision+i+1 : 0);
+    const voxels = device.createBuffer({size:ids.byteLength,
+      usage:GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+    device.queue.writeBuffer(voxels,0,ids);
+    const size = [256,160], usage = GPUTextureUsage.RENDER_ATTACHMENT;
+    const depth = device.createTexture({size,format:"depth24plus",usage});
+    const encoder = device.createCommandEncoder();
+    const [left,right] = contexts.map((context,eye) => {
+      const texture = device.createTexture({size,format:"r32uint",usage:usage | GPUTextureUsage.COPY_SRC});
+      const pass = encoder.beginRenderPass({colorAttachments:[
+        {view:context.getCurrentTexture().createView(),loadOp:"clear",storeOp:"store",clearValue:[0.03,0.06,0.11,1]},
+        {view:texture.createView(),loadOp:"clear",storeOp:"store",clearValue:[0,0,0,0]}],
+        depthStencilAttachment:{view:depth.createView(),depthLoadOp:"clear",depthStoreOp:"discard",depthClearValue:1}});
+      pass.setPipeline(pipeline);
+      pass.setVertexBuffer(0,voxels);
+      pass.draw(6,ids.length,6*eye);
+      pass.end();
+      return texture;
+    });
+    device.queue.submit([encoder.finish()]);
+    depth.destroy();
+    const view = open({revision,pixels:256,left,right,voxels,width:5,height:3});
+    return {
+      probe: overrides => view.child("probe",{leftX:116,rightX:140,row:80,x:2,y:1,z:1,...overrides}),
+      close() { view.close(); for (const b of [left,right,voxels]) b.destroy(); }
+    };
+  };
+}
+
+async function confirm(p, revision, id) {
+  await p.ready.confirm;
+  const c = p.child("confirm");
+  check(c.results.revision === revision && c.results.object === id, "selection at revision "+revision);
+  c.close();
+  p.close();
+}
+
+async function device() {
+  const adapter = await navigator.gpu.requestAdapter();
+  return adapter.requestDevice();
+}
+
+const log = document.querySelector("pre");
+let current;
+try {
+  current = await device();
+  const original = current;
+  original.pushErrorScope("validation");
+  const draw = await renderer(original);
+  const first = draw(7);
+  const a = first.probe(), mismatch = first.probe({rightX:172}), hidden = first.probe({z:2});
+  check(a.cancel("preview"), "pending preview");
+  first.close();
+  const newer = draw(8);
+  const b = newer.probe();
+  await Promise.all([confirm(b,8,823), confirm(a,7,723), confirm(mismatch,7,0), confirm(hidden,7,0)]);
+  const error = await original.popErrorScope();
+  if (error) throw error;
+
+  // Keep an old handle to make sure loss cannot silently rebind a probe.
+  log.textContent = "Checking device loss and stale observations…";
+  original.destroy();
+  check((await original.lost).reason === "destroyed", "unexpected original device loss");
+  current = undefined;
+  const stale = newer.probe();
+  await stale.ready.confirm.then(() => { throw new Error("admitted on a lost device"); },
+    e => check(e.message.includes("device lost"), e.message));
+  stale.close();
+  newer.close();
+  log.textContent = "Checking the restored selection…";
+  current = await device();
+  const replacement = current;
+  replacement.pushErrorScope("validation");
+  const restored = (await renderer(replacement))(8);
+  await confirm(restored.probe(),8,823);
+  restored.close();
+  const restoredError = await replacement.popErrorScope();
+  if (restoredError) throw restoredError;
+  replacement.destroy();
+  check((await replacement.lost).reason === "destroyed", "unexpected replacement device loss");
+  current = undefined;
+  log.textContent = "PASS · two eyes, three slices, cancellation, overlapping revisions and device replacement";
+} catch (e) {
+  log.textContent = "FAIL\n"+log.textContent+"\n"+e.message;
+} finally {
+  current?.destroy();
+}
+</script>
+</html>

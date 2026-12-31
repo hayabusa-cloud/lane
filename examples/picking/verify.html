@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Picking checks</title>
+<style>pre { white-space: pre-wrap; overflow-wrap: anywhere }</style>
+<a href="./">Back to Beacon Towers</a>
+<pre>Checking WebGPU…</pre>
+<script type="module">
+import { renderer } from "./scene.mjs";
+import { plan } from "./picking.mjs";
+import { checkPage, checkRedrawFailure } from "../check-page.mjs";
+
+async function play(get, until, loseDevice) {
+  const next = get("#next");
+  const confirm = get("#confirm");
+  await until(() => !next.disabled);
+  function press(canvas, key, times = 1) {
+    for (let i = 0; i < times; i++) canvas.dispatchEvent(new KeyboardEvent("keydown", {key}));
+  }
+  const canvas = get("canvas");
+  if (get("pre").textContent !== plan || !plan.includes("ready before admission")) throw Error("Missing gate");
+  const bounds = canvas.getBoundingClientRect();
+  const x = bounds.left + bounds.width/2, y = bounds.top + bounds.height*163/384;
+  function pointer(type, options) {
+    canvas.dispatchEvent(new PointerEvent(type, {
+      pointerId:1, isPrimary:true, pointerType:"mouse", clientX:x, clientY:y, ...options
+    }));
+  }
+  const idle = get("output").value;
+  // Even a drag that returns to the press must not select the roof.
+  pointer("pointerdown");
+  pointer("pointermove", {clientY:y+20});
+  pointer("pointerup");
+  if (get("output").value !== idle) throw Error("Vertical drag selected a block");
+  const before = get(".tag").textContent;
+  pointer("pointerdown");
+  pointer("pointerup", {clientX:x+30});
+  if (get("output").value !== idle || get(".tag").textContent === before) throw Error("Missed orbit on release");
+  for (const end of ["pointercancel", "lostpointercapture"]) {
+    pointer("pointerdown");
+    pointer(end);
+    pointer("pointerup");
+  }
+  pointer("pointerdown", {button:2});
+  pointer("pointerup", {button:2});
+  if (get("output").value !== idle) throw Error("Unexpected selection");
+  for (const button of ["#next", "#right", "#reset"]) {
+    pointer("pointerdown");
+    get(button).click();
+    pointer("pointerup");
+    if (get("output").value !== idle) throw Error("Press survived " + button);
+  }
+
+  // Replace a pending pick, redraw twice, then commit using the original ID.
+  press(canvas, "ArrowLeft", 5);
+  press(canvas, "Enter");
+  pointer("pointerdown");
+  // A second device can have its own primary pointer.
+  pointer("pointercancel", {pointerId:2, pointerType:"touch"});
+  pointer("pointerup");
+  get("#right").click();
+  if (!get(".tag").textContent.includes("75°")) throw Error("Camera did not rotate");
+  next.click();
+  await until(() => !confirm.disabled);
+  confirm.click();
+  if (!get("output").value.includes("Confirmed block 713 from view 7")) throw Error("Lost selection");
+  press(canvas, "Enter");
+  const cursor = get("#aim");
+  const marker = get("#mark");
+  const {left, top} = cursor.style;
+  press(canvas, "ArrowRight", 4);
+  if (marker.style.left !== left || cursor.style.left === left) throw Error("Pending selection moved");
+  await until(() => !confirm.disabled);
+  press(canvas, "ArrowDown", 8);
+  if (marker.style.top !== top || cursor.style.top === top) throw Error("Ready selection moved");
+  confirm.click();
+  if (!marker.hidden || !get("output").value.includes("813")) throw Error("Confirmed the cursor");
+
+  for (const score of [2,3]) {
+    if (score === 3) {
+      next.click();
+      press(canvas,"ArrowRight",4);
+      press(canvas,"ArrowUp",8);
+    }
+    press(canvas,"Enter");
+    await until(() => !confirm.disabled);
+    confirm.click();
+    if (get("#score").textContent !== score + " / 3") throw Error(get("output").value);
+  }
+  if (!next.disabled || !confirm.disabled) throw Error("Game did not finish");
+  get("#reset").click();
+  if (next.disabled || get("#score").textContent !== "0 / 3") throw Error("Restart failed");
+  await loseDevice();
+  const message = get("output").value;
+  const position = cursor.style.left;
+  press(canvas, "ArrowRight");
+  press(canvas, "Enter");
+  if (get("button:enabled") || cursor.style.left !== position || get("output").value !== message) {
+    throw Error("Active selection after device loss");
+  }
+}
+const status = document.querySelector("pre");
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw new Error("WebGPU unavailable");
+  const device = await adapter.requestDevice();
+  device.pushErrorScope("validation");
+  const draw = await renderer(device);
+  const canvas = document.createElement("canvas");
+  const a = draw(canvas, 7);
+  const context = canvas.getContext("webgpu");
+  context.unconfigure();
+  const b = draw(canvas, 8);
+  const old = a.probe(256,163);
+  a.close();
+  // Reuse the first attachment before its readback settles. A second
+  // close must not release storage now owned by another open view.
+  context.configure({...context.getConfiguration(), alphaMode:"opaque"});
+  const c = draw(canvas, 9);
+  if (context.getConfiguration().alphaMode !== "premultiplied") throw Error("Lost canvas transparency");
+  a.close();
+  const d = draw(document.createElement("canvas"), 10);
+  let closed = false;
+  try { a.probe(256,163); } catch { closed = true; }
+  if (!closed) throw Error("Retired view admitted a new probe");
+  const recent = b.probe(256,163);
+  const blank = b.probe(0,0);
+  const third = c.probe(256,163);
+  const fourth = d.probe(256,163);
+  b.close();
+  c.close();
+  d.close();
+  old.cancel("preview");
+  let refused = false;
+  try { old.child("confirm"); } catch { refused = true; }
+  if (!refused) throw new Error("Early confirmation was admitted");
+  if (await recent.results.preview !== 813 || await blank.results.preview !== 0) throw new Error("Wrong pixel");
+  if (await third.results.preview !== 913 || await fourth.results.preview !== 1013) throw Error("Open views shared IDs");
+  if (await old.results.preview.catch(e => e.name) !== "AbortError") throw new Error("Cancellation lost");
+  await old.ready.confirm;
+  if (old.child("confirm").results.id !== 713 || old.child("confirm").results.id !== 713) {
+    throw new Error("Confirmation lost its original view");
+  }
+  const error = await device.popErrorScope();
+  if (error) throw error;
+  device.destroy();
+  await checkPage(play);
+  await checkRedrawFailure("#next");
+  status.textContent = ["PASS", adapter.info.vendor, adapter.info.architecture,
+    "Four depth-tested views across two canvases, center IDs 713, 813, 913 and 1013, background 0",
+    "Early rejection, canceled preview, two synchronous confirmations after close",
+    "Three beacons, orbit, pointer cancellation, canvas reconfiguration and selection across redraws"].join("\n");
+} catch (error) { status.textContent = "FAIL\n"+error.message; }
+</script>
+</html>

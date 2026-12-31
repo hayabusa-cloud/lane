@@ -1,0 +1,109 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '**/*.go'
+      - go.mod
+      - go.sum
+      - BENCHMARKS.md
+      - .github/workflows/benchmarks.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  benchmarks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Check that shared length queries scale with the number of layers
+        run: |
+          # Check each case separately. Walking the chain for every layer
+          # quadruples the work when both dimensions double.
+          go test -c -covermode=count -coverpkg=./internal/program -o "$RUNNER_TEMP/plan.test" ./internal/plan
+          for shape in one both chainFirst chainLast indirect triangle adjacent ring sharedMap sharedZip equalUses \
+              chainInside chainOutside sparseChain twoChains threeChains interleaved interleavedRing interleavedChains \
+              allLayers allOperands; do
+            for n in 256 512; do
+              "$RUNNER_TEMP/plan.test" -test.timeout=120s -test.run "^TestLayerLengths$/^$n$/^$shape$" \
+                -test.coverprofile="$RUNNER_TEMP/$shape-$n.out"
+            done
+            awk -v shape="$shape" '
+              FNR == 1 { n++ }
+              NF == 3 { work[n] += $2 * $3 }
+              END {
+                print shape, "executed statements for 256 and 512 layers:", work[1], work[2]
+                exit !(work[1] > 0 && work[2] > 0 && work[2] < 3 * work[1])
+              }
+            ' "$RUNNER_TEMP"/"$shape"-{256,512}.out
+          done
+      - name: Measure linking, planning, module emission and Go replay
+        run: |
+          {
+            go version
+            uname -smr
+            go test -p 1 -run '^$' -bench . -benchmem -benchtime=300ms -count=10 -cpu=1 -timeout 120s ./internal/plan ./internal/host ./internal/webgpu
+          } | tee "$RUNNER_TEMP/benchmarks.txt"
+      - name: Check samples and summarize
+        run: |
+          awk '
+            BEGIN {
+              n = split("BenchmarkScalarPlan/Immediate BenchmarkScalarPlan/Delayed BenchmarkFieldPlan " \
+                        "BenchmarkStagedPlan/Inputs BenchmarkStagedPlan/Loads BenchmarkStagedPlan/Prior " \
+                        "BenchmarkStagedPlan/Results BenchmarkStagedPlan/Waits BenchmarkStagedPlan/SharedWait " \
+                        "BenchmarkStagedPlan/Stores " \
+                        "BenchmarkBalancedMaps BenchmarkSharedMaps BenchmarkTerminalRun " \
+                        "BenchmarkRequirements/Link BenchmarkRequirements/Emit BenchmarkModule " \
+                        "BenchmarkReplay BenchmarkTimeline BenchmarkField/65 BenchmarkField/65539", names)
+              print "### Go benchmarks with GOMAXPROCS=1"
+              print "Each row averages ten runs with `-benchtime=300ms`. Browser and GPU execution are excluded."
+              print ""
+              print "| Benchmark | ns/op | B/op | allocs/op |"
+              print "|---|---:|---:|---:|"
+            }
+            /^Benchmark/ && $4 == "ns/op" && $6 == "B/op" && $8 == "allocs/op" {
+              count[$1]++
+              ns[$1] += $3
+              bytes[$1] += $5
+              allocs[$1] += $7
+            }
+            END {
+              for (i = 1; i <= n; i++) {
+                name = names[i]
+                if (count[name] != 10) {
+                  printf "::error::%s returned %d samples, expected 10\n", name, count[name] > "/dev/stderr"
+                  failed = 1
+                  continue
+                }
+                printf "| %s | %.2f | %.1f | %.1f |\n", name, ns[name]/10, bytes[name]/10, allocs[name]/10
+              }
+              exit failed
+            }
+          ' "$RUNNER_TEMP/benchmarks.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: lane-benchmarks
+          path: ${{ runner.temp }}/benchmarks.txt
+          if-no-files-found: error

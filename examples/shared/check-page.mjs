@@ -1,0 +1,73 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+// Exercise the real controls without exposing test hooks in the examples.
+export async function checkPage(run) {
+  const frame = document.createElement("iframe");
+  // A display:none frame cannot exercise keyboard focus.
+  frame.style.cssText = "position:fixed;inset:0;opacity:0;pointer-events:none";
+  frame.tabIndex = -1;
+  frame.src = "./";
+  try {
+    await new Promise(resolve => {
+      frame.onload = resolve;
+      document.body.append(frame);
+    });
+    const page = frame.contentDocument;
+    const get = selector => page.querySelector(selector);
+    // The module can still be waiting for a device when the document loads.
+    function until(test) {
+      if (test()) return;
+      return new Promise((resolve, reject) => {
+        const observer = new MutationObserver(() => {
+          if (!test()) return;
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve();
+        });
+        const timer = setTimeout(() => {
+          observer.disconnect();
+          reject(new Error("Timed out at " + get("output")?.value));
+        }, 10000);
+        observer.observe(page.body, {childList: true, attributes: true, subtree: true});
+      });
+    }
+    async function loseDevice() {
+      const context = get("canvas").getContext("webgpu");
+      const {device} = context.getConfiguration();
+      const before = get("output").value;
+      device.destroy();
+      await until(() => !page.body.classList.contains("ready"));
+      // A pending map can reject before device.lost settles.
+      const message = get("output").value;
+      await device.lost;
+      if (!message || message === before || get("output").value !== message ||
+          get(".plan-only") || !get("pre").textContent) {
+        throw Error("Expected a stable error and plan after device loss");
+      }
+    }
+    await run(get, until, loseDevice);
+  } finally {
+    frame.remove();
+  }
+}
+
+// Interrupt a redraw after startup, while the page still owns its device.
+export function checkRedrawFailure(selector) {
+  return checkPage(async (get, until) => {
+    const button = get(selector);
+    await until(() => !button.disabled);
+    const {device} = get("canvas").getContext("webgpu").getConfiguration();
+    const message = "Interrupted redraw";
+    device.createCommandEncoder = () => { throw Error(message); };
+    try {
+      button.click();
+    } finally {
+      delete device.createCommandEncoder;
+    }
+    if (get("output").value !== message || get("button:enabled")) throw Error("Redraw failure escaped");
+    await device.lost;
+    if (get("output").value !== message || !get("pre").textContent) throw Error("Lost error or plan");
+  });
+}

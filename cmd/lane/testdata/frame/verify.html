@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Frame snapshots</title>
+<a href="../">Dashboard</a>
+<pre>Checking frame snapshots…</pre>
+<script type="module">
+import {create, timeline} from "./frame.mjs";
+
+const status = document.querySelector("pre");
+let device;
+async function run(open, count, wrapped) {
+  const label = (wrapped ? "wrapped" : "direct") + ", length " + count;
+  function check(ok, revision, name) {
+    if (!ok) throw Error(`${label}, revision ${revision}, wrong ${name}`);
+  }
+  const {COPY_SRC, COPY_DST, STORAGE, MAP_READ} = GPUBufferUsage;
+  const buffer = (size, usage) => device.createBuffer({size, usage});
+  const data = buffer(4 * count, COPY_SRC | COPY_DST);
+  const other = buffer(4, COPY_SRC | COPY_DST);
+  const score = buffer(4, STORAGE | COPY_DST);
+  const copy = buffer(4, STORAGE | COPY_SRC);
+  const steps = 3;
+  const stored = buffer(4 * steps, MAP_READ | COPY_DST);
+  const inputs = {data, other, score, copy, i:count - 1};
+  let exposed;
+  function trace(frame, inputs) {
+    exposed = frame.state;
+    return open(frame, inputs);
+  }
+  // Position and revision both affect each word. The largest sum wraps.
+  const base = revision => (revision + 1) * 65537;
+  const field = revision => Uint32Array.from({length:count}, (_, i) => base(revision) + i);
+  const matches = (words, revision) => words.length === count &&
+    words.every((word, i) => word === base(revision) + i);
+  const seed = field(0);
+  const world = timeline(wrapped ? trace : open, {state:seed});
+  seed.fill(0);
+  const probes = [];
+  for (let revision = 0; revision < steps; revision++) {
+    device.queue.writeBuffer(data, 0, field(revision + 1));
+    device.queue.writeBuffer(other, 0, Uint32Array.of(42 + revision));
+    device.queue.writeBuffer(score, 0, Uint32Array.of(71 + revision));
+    const frame = await world.advance(revision, inputs);
+    const {results} = frame.view;
+    const sum = count * base(revision) + count * (count - 1) / 2;
+    check(results.sum === (sum >>> 0), revision, "CPU sum");
+    probes.push(frame.view.child("probe"));
+    const [next, whole, point, receipt] = await Promise.all([
+      results.next, results.whole, results.point, results.copy
+    ]);
+    check(matches(next, revision + 1), revision, "successor");
+    check(whole.length === 1 && whole[0] === 42 + revision, revision, "preview");
+    check(point === next[inputs.i], revision, "point preview");
+    check(receipt === copy, revision, "store receipt");
+    next.fill(0);
+    whole.fill(0);
+    await frame.view.done;
+    frame.release();
+    exposed?.fill(0);
+
+    // Save each score before reusing its destination on the same queue.
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(copy, 0, stored, 4 * revision, 4);
+    device.queue.submit([encoder.finish()]);
+  }
+  await stored.mapAsync(GPUMapMode.READ);
+  const scores = new DataView(stored.getMappedRange());
+  for (let revision = probes.length - 1; revision >= 0; revision--) {
+    check(scores.getUint32(4 * revision, true) === 71 + revision, revision, "stored score");
+    const probe = probes[revision];
+    await probe.ready.confirm;
+    for (let i = 0; i < 2; i++) {
+      const {previous, whole, point} = probe.child("confirm").results;
+      check(matches(previous, revision), revision, "previous field");
+      check(whole.length === 1 && whole[0] === 42 + revision, revision, "whole field");
+      check(point === base(revision + 1) + count - 1, revision, "selected word");
+      previous.fill(0);
+      whole.fill(0);
+    }
+    probe.close();
+  }
+  check(world.revision === steps && matches(world.snapshot().state, steps), steps, "committed field");
+  stored.unmap();
+  for (const b of [data, other, score, copy, stored]) b.destroy();
+}
+
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("WebGPU unavailable");
+  device = await adapter.requestDevice();
+  const open = await create(device);
+  for (const count of [1, 7, 65536]) {
+    for (const wrapped of [false, true]) await run(open, count, wrapped);
+  }
+  status.textContent = "PASS · 18 advances, CPU sums, stored scores and repeated confirmations after release";
+} catch (error) {
+  status.textContent = "FAIL · " + error.message;
+} finally {
+  device?.destroy();
+}
+</script>
+</html>

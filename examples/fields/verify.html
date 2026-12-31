@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · field transfers</title>
+<style>
+  body { max-width: 56rem; margin: 10vh auto; padding: 0 2rem; font: 18px/1.6 system-ui; color: #193242 }
+  h1 { font-size: clamp(2rem, 5vw, 3.3rem); letter-spacing: -.04em; line-height: 1.1 }
+  output { display: block; padding: 1rem; background: #e1f6ed; overflow-wrap: anywhere }
+  pre { font-size: .82rem; overflow-x: auto }
+</style>
+<a href="../">Dashboard</a>
+<h1>CPU and GPU fields</h1>
+<p>Combine two CPU corrections with GPU data. Check independent snapshots,
+original and corrected samples from one four-byte read, ordered GPU writes
+and a sum over nine buffers.</p>
+<output>Requesting a WebGPU device…</output>
+<pre></pre>
+<script type="module">
+import { create } from "./fields.mjs";
+const status = document.querySelector("output");
+const log = document.querySelector("pre");
+const check = (ok, message) => { if (!ok) throw Error(message); };
+function equal(words, want, label) {
+  check(words instanceof Uint32Array && words.length === want.length &&
+    words.every((x, i) => x === want[i]), label);
+}
+let device;
+try {
+  const adapter = await navigator.gpu.requestAdapter();
+  device = await adapter.requestDevice();
+  const name = adapter.info.architecture || "WebGPU";
+  status.textContent = "Checking "+name+" · create pipelines";
+  const errors = [];
+  device.addEventListener("uncapturederror", e => errors.push(e.error.message));
+  const view = await create(device);
+  const buffer = size => device.createBuffer({size,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+  async function read(b) {
+    const tmp = device.createBuffer({size: b.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(b, 0, tmp, 0, b.size);
+    device.queue.submit([enc.finish()]);
+    await tmp.mapAsync(GPUMapMode.READ);
+    const result = new Uint32Array(tmp.getMappedRange()).slice();
+    tmp.unmap();
+    tmp.destroy();
+    return result;
+  }
+  const lengths = [1, 2, 63, 64, 65, 4097, 65539];
+  async function test(n, seed) {
+    const values = f => Uint32Array.from({length:n}, (_, i) => f(i));
+    const left = values(i => i + seed), right = values(i => Math.imul(0x9e3779b1, i + 1));
+    // One occurrence supplies a padded view with unrelated application metadata.
+    const input = seed === 1 ? left : new Uint32Array(n + 2).subarray(1, n + 1);
+    if (input !== left) {
+      input.set(left);
+      Object.defineProperties(input, {length: {value: n + 2}, byteLength: {value: 0}});
+    }
+    const original = values(i => i * i + seed);
+    const changes = values(i => left[i] - right[i]);
+    const corrected = values(i => original[i] + 3 * changes[i] + 1);
+    const make = () => buffer(left.byteLength);
+    const base = make(), offsets = make(), target = make();
+    device.queue.writeBuffer(base, 0, original);
+    const run = view({left: input, right, base, offsets, target});
+    equal(run.results.changes, changes, "CPU result");
+    run.results.changes.fill(0);
+    const index = n - 1;
+    const probe = run.child("probe", {index});
+    const layers = {};
+    for (let i = 0; i < 8; i++) {
+      layers["layer" + i] = make();
+      device.queue.writeBuffer(layers["layer" + i], 0, values(j => i + j));
+    }
+    const normalized = make();
+    const stack = run.child("stack", {...layers, normalized});
+    check(stack.results.count === n, "entry-ready length");
+    if (seed === 1) {
+      check(run.cancel("words"), "cancel");
+      await run.results.words.then(() => check(false, "delivery after cancel"),
+        e => check(e.name === "AbortError", "cancel outcome"));
+    } else {
+      const words = await run.results.words;
+      equal(words, corrected, "GPU snapshot");
+      words.fill(0);
+    }
+    const snapshot = await probe.results.snapshot;
+    equal(snapshot, corrected, "child snapshot");
+    snapshot.fill(0);
+    await run.ready.inspect;
+    const inspect = run.child("inspect", {index});
+    check(inspect.results.sample === corrected[index], "bound snapshot");
+    inspect.close();
+    check(await probe.results.original === original[index], "original selection");
+    check(await probe.results.sample === corrected[index], "corrected selection");
+    check(await run.results.sum === corrected.reduce((a, b) => (a + b) >>> 0, 0), "sum");
+    equal(await stack.results.layers, values(i => original[i] + 28 + 8*i), "split passes");
+    const expected = values(i => original[i] + 28);
+    check(await stack.results.normalized === normalized, "indexed store receipt");
+    equal(await read(normalized), expected, "global index");
+    check(await stack.results.checksum === expected.reduce((a,b) => (a+b) >>> 0, 0), "indexed reduction");
+    check(await run.results.target === target && await run.results.offsets === offsets, "receipts");
+    equal(await read(target), corrected, "GPU store");
+    equal(await read(offsets), changes, "CPU store");
+    stack.close();
+    probe.close();
+    run.close();
+    for (const b of [base, offsets, target, normalized, ...Object.values(layers)]) b.destroy();
+  }
+  for (const n of lengths) {
+    status.textContent = "Checking "+name+" · "+n+" words · two overlapping views";
+    await Promise.all([test(n, 1), test(n, 97)]);
+    log.textContent += n.toLocaleString() + " words · two independent views passed\n";
+  }
+  check(!errors.length, errors.join("\n"));
+  status.textContent = "Checking "+name+" · device release";
+  device.destroy();
+  const info = await device.lost;
+  check(info.reason === "destroyed", info.message || "unexpected device loss");
+  device = undefined;
+  status.textContent = "PASS · " + lengths.length + " lengths, 1 through 65,539 words · " + name;
+} catch (e) {
+  status.textContent = "FAIL · " + status.textContent + " · " + e.message;
+} finally {
+  device?.destroy();
+}
+</script>

@@ -1,0 +1,139 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · scalar passes</title>
+<style>pre { white-space: pre-wrap; overflow-wrap: anywhere }</style>
+<a href="../">Dashboard</a>
+<pre>Running…</pre>
+<script type="module">
+import { create } from "./rounds.mjs";
+const status = document.querySelector("pre");
+function check(ok, message) { if (!ok) throw Error(message); }
+try {
+  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const view = await create(device);
+  const buffers = [];
+  function words(...values) {
+    const b = device.createBuffer({size: 4 * values.length,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+    device.queue.writeBuffer(b, 0, new Uint32Array(values));
+    buffers.push(b);
+    return b;
+  }
+  async function readWords(b, index, size) {
+    const tmp = device.createBuffer({size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    const e = device.createCommandEncoder();
+    e.copyBufferToBuffer(b, 4 * index, tmp, 0, size);
+    device.queue.submit([e.finish()]);
+    await tmp.mapAsync(GPUMapMode.READ);
+    const x = new Uint32Array(tmp.getMappedRange()).slice();
+    tmp.unmap();
+    tmp.destroy();
+    return x;
+  }
+  async function read(b, index = 0) { return (await readWords(b, index, 4))[0]; }
+  const older = view({field:words(1, 3, 5)}), newer = view({field:words(3, 6, 10)});
+  const runs = [older, newer].map((v,i) => {
+    const target = words(7), dest = words(99), x = 17 + i;
+    const args = {x, index:1, target};
+    for (let j = 0; j < 9; j++) args[j] = words(j + 1);
+    const press = v.child("press", args);
+    const copy = v.child("copy", {target:dest});
+    const parity = v.child("check", {data: words(1,2,i)});
+    v.close();
+    args.x = 0;
+    args.target = null;
+    for (let j = 0; j < 9; j++) device.queue.writeBuffer(args[j], 0, new Uint32Array([0]));
+    return {v, press, copy, parity, target, dest, x, root:i ? 19 : 9, sample:i ? 6 : 3};
+  });
+  check(older.cancel("root"), "late cancellation");
+  for (const {v, press, copy, parity, target, dest, x, root, sample} of runs.reverse()) {
+    const expected = x + 45 + root + sample;
+    const flag = (expected & 1) === 1;
+    check(await press.results.before === x + 45, "wrong snapshot");
+    check(await press.results.flag === flag, "wrong flag");
+    check(await press.child("repeat").results.value === expected, "wrong version");
+    check(await parity.results.odd === (v === older), "direct reduction");
+    check(await press.results.target === target && await copy.results.target === dest, "wrong buffer");
+    await Promise.all([press.done, copy.done]);
+    check(await read(target) === Number(flag) && await read(dest) === root, "wrong store");
+  }
+  // Inputs 0 and 7 both use binding 0, in different passes.
+  const v = view({field:words(1)});
+  const args = {x:0, index:0, target:words(0)};
+  for (let j = 0; j < 9; j++) if (j !== 7) args[j] = words(j);
+  const missing = v.child("press", args);
+  await missing.results.before.then(
+    () => check(false, "accepted a missing input"),
+    error => check(error.message.includes("binding 0 in pass 2 of view/press"), error.message));
+  await missing.done;
+  for (const n of [1, 63, 64, 65, 4097]) {
+    const data = Array.from({length:n}, (_, i) => i % 3 ? 0 : 7);
+    const mask = words(...data), args = words(0, 99);
+    const prefix = words(...data, 101), dst = words(0, 103);
+    const draw = v.child("draw", {mask, args});
+    const staged = v.child("staged", {values:mask, prefix, dst});
+    const ranks = await draw.results.ranks;
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+      if (data[i]) count++;
+      check(ranks[i] === count, "rank at " + i);
+    }
+    await draw.ready.inspect;
+    check(await draw.results.count === count && draw.child("inspect").results.instances === count, "count");
+    check(await draw.results.args === args && await read(args) === count && await read(args, 1) === 99, "args");
+    const total = 7 * count, sum = data[0] + total;
+    check(await staged.results.sum === sum, "scan endpoints");
+    check(await staged.results.prefix === prefix && await read(prefix, n - 1) === total &&
+      await read(prefix, n) === 101, "scan destination");
+    check(await staged.results.dst === dst && await read(dst) === total + 2 * sum &&
+      await read(dst, 1) === 103, "carried endpoint");
+    await staged.done;
+
+    // Use global indices across workgroups. Several lanes write the same
+    // maximum, some addresses miss and others wrap back into the field.
+    const offsets = data.map((_, i) => [1, 0, n, -i >>> 0][i % 4]);
+    const packed = words(...Array(n + 1).fill(99));
+    const shift = v.child("shift", {data:mask, offset:words(...offsets), packed});
+    const maxima = new Uint32Array(n), selected = new Uint32Array(n);
+    const lookup = await shift.results.lookup;
+    let next = 0;
+    for (let i = 0; i < n; i++) {
+      const j = (i + offsets[i]) >>> 0, x = data[i] + i;
+      check(lookup[i] === (data[j] ?? 0), "gather at " + i);
+      if (j < n) maxima[j] = Math.max(maxima[j], x);
+      if (offsets[i]) selected[next++] = x;
+    }
+    const observed = await shift.results.maxima;
+    check(maxima.every((x,i) => x === observed[i]), "scatter at length " + n);
+    check(await shift.results.packed === packed, "pack destination");
+    const result = await readWords(packed, 0, packed.size);
+    check(selected.every((x,i) => x === result[i]) && result[n] === 99, "pack at length " + n);
+  }
+  const end = words(0, 99);
+  const joined = v.child("join", {values:words(6,17,23,11), addr:words(3,0,3,1), index:0, end});
+  check(await joined.results.sum === 29, "scatter maximum and compacted head");
+  check(await joined.results.sample === 11, "gather sample");
+  check(await joined.results.ends === 11 + 17, "shared gather endpoints");
+  check(await joined.results.end === end && await read(end) === 17 && await read(end, 1) === 99, "gather tail");
+  const pairs = {};
+  for (let i = 0; i < 8; i++) {
+    pairs["in" + i] = words(0x80000001 + i);
+    pairs["out" + i] = words(0, 91 + i);
+  }
+  const batch = v.child("batch", pairs);
+  await batch.done;
+  for (let i = 0; i < 8; i++) {
+    const out = pairs["out" + i];
+    check(await batch.results["out" + i] === out, "receipt " + i);
+    const [value, tail] = await readWords(out, 0, 8);
+    check(value === 2 * (1 + i) && tail === 91 + i, "store " + i);
+  }
+  v.close();
+  for (const b of buffers) b.destroy();
+  device.destroy();
+  status.textContent = "PASS · two versions, nine scalar inputs across four passes, eight stores across two passes, direct and staged endpoints, indexed gather, scatter and compaction through 4097 words, late joins, missing input in pass 2";
+} catch (e) {
+  status.textContent = "FAIL · " + e.message;
+}
+</script>

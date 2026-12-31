@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>lane · Field parameters</title>
+<pre>Checking shared field parameters…</pre>
+<script type="module">
+import {create} from "./parameters.mjs";
+const status = document.querySelector("pre");
+try {
+  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  device.pushErrorScope("validation");
+  const open = await create(device);
+  for (const n of [1, 63, 64, 65, 4097]) {
+    const x = Uint32Array.from({length:n}, (_,i) => i%3 ? i : 0);
+    const older = open({x, delta:7, sign:-0});
+    const newer = open({x, delta:11, sign:0});
+    for (const [view, delta, flip] of [[newer,11,false], [older,7,true]]) {
+      const inputs = {flip};
+      const buffers = [];
+      function storage(data) {
+        const b = device.createBuffer({size:data.byteLength,
+          usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+        device.queue.writeBuffer(b,0,data);
+        buffers.push(b);
+        return b;
+      }
+      inputs.data = storage(x);
+      inputs.start = storage(Uint32Array.of(23));
+      const fields = ["prefix","packed","adjust","readAdjust","directAdjust","stagedAdjust","sharedAdjust"];
+      const tail = fields.length*n;
+      const result = new Uint32Array(tail+13);
+      result.fill(12345);
+      const targets = {
+        total:tail, scalar:tail+1, directResult:tail+2, stagedResult:tail+3, sharedResult:tail+4
+      };
+      fields.forEach((name,i) => targets[name] = i*n);
+      for (let i=0; i<8; i++) {
+        inputs["x"+i] = storage(Uint32Array.of(0x80000000+delta+i));
+        targets["out"+i] = tail+5+i;
+      }
+      for (const [key, offset] of Object.entries(targets)) {
+        inputs[key] = storage(result.subarray(offset,offset+(offset < tail ? n : 1)));
+      }
+      // Both helpers also allocate private buffers. A missing store target
+      // must reject its receipt without affecting the other destinations.
+      if (n === 1) {
+        const partial = view.child("draw",{...inputs, prefix:undefined, packed:undefined});
+        const {prefix, packed, total, scalar} = partial.results;
+        for (const result of await Promise.allSettled([prefix, packed])) {
+          if (!(result.reason instanceof RangeError)) throw Error("missing destination accepted");
+        }
+        if (await total !== inputs.total || await scalar !== inputs.scalar)
+          throw Error("lost an independent store receipt");
+        await partial.done;
+      }
+      const draw = view.child("draw",inputs);
+      const batch = view.child("batch",inputs);
+      const words = view.child("read",{...inputs, adjust:inputs.readAdjust});
+      const stores = ["direct","staged","shared"].map(name => view.child(name, {
+        ...inputs, adjust:inputs[name+"Adjust"], result:inputs[name+"Result"]
+      }));
+      view.close();
+      const events = [draw,batch,words,...stores];
+      await Promise.all(events.flatMap(event => Object.values(event.results)));
+      await Promise.all(events.map(event => event.done));
+      const read = device.createBuffer({size:result.byteLength,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+      const encoder = device.createCommandEncoder();
+      for (const [key, offset] of Object.entries(targets))
+        encoder.copyBufferToBuffer(inputs[key],0,read,4*offset,inputs[key].size);
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const got = new Uint32Array(read.getMappedRange());
+      result.fill(0);
+      let used = 0, sum = 0, prefix = 0;
+      for (let i = 0; i < n; i++) {
+        const y = x[i]+delta;
+        sum += flip ? ~y : y;
+        result[i] = prefix += y;
+        if (x[i]) result[n+used++] = flip ? ~x[i] : x[i];
+        for (let j=2; j<fields.length; j++) result[j*n+i] = y;
+      }
+      result[targets.total] = sum;
+      result[targets.scalar] = 23+delta;
+      result[targets.directResult] = 23 ^ (flip ? 0x80000000 : 0);
+      result[targets.stagedResult] = 23+2*23;
+      result[targets.sharedResult] = 23+delta+2*23;
+      for (let i=0; i<8; i++) {
+        const expected = 0x80000000+delta+i;
+        result[targets["out"+i]] = expected;
+        if (await words.results["out"+i] !== expected) throw Error("wrong scalar readback "+i);
+      }
+      const bad = got.findIndex((value,i) => value !== result[i]);
+      if (bad !== -1) throw Error("length "+n+" word "+bad+" expected "+result[bad]+" got "+got[bad]);
+      read.unmap();
+      read.destroy();
+      for (const b of buffers) b.destroy();
+    }
+  }
+  const error = await device.popErrorScope();
+  if (error) throw error;
+  status.textContent = "PASS · two views, shared and disjoint uploads, signed zero, a CPU round trip, eight stores and readbacks through 4,097 words";
+  device.destroy();
+} catch (error) { status.textContent = "FAIL " + error.message; }
+</script>
+</html>

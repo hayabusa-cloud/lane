@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Selection across frames</title>
+<a href="../">Dashboard</a>
+<pre>Checking selections across frames…</pre>
+<script type="module">
+import {create, timeline} from "./selection.mjs";
+
+const status = document.querySelector("pre");
+let device;
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("WebGPU unavailable");
+  device = await adapter.requestDevice();
+  const state = timeline(await create(device), {revision:7, selected:0});
+  const first = await state.advance(0, {id:713});
+  const second = await state.advance(1, {id:813});
+  const current = state.snapshot();
+  if (state.revision !== 2 || current.revision !== 9 || current.selected !== 813)
+    throw Error("wrong committed state");
+
+  // Both frames are older than the current state. Each probe must use
+  // the view that supplied its ID range, even after the frame closes.
+  const pending = [];
+  for (const [frame, view] of [[second, 8], [first, 7]]) {
+    const start = view * 100;
+    for (const id of [713, 799, 800, 813, 0]) {
+      const want = id >= start && id < start + 100 ? id : 0;
+      const probe = frame.view.child("probe", {id});
+      const {cpu, gpu} = probe.results;
+      probe.close();
+      if (cpu !== want) throw Error(`view ${view}, ID ${id} returned ${cpu} on the CPU`);
+      if (!(gpu instanceof Promise)) throw Error("expected a deferred GPU result");
+      pending.push({view, id, want, gpu});
+    }
+    frame.release();
+  }
+  for (const {view, id, want, gpu} of pending) {
+    const value = await gpu;
+    if (value !== want) throw Error(`view ${view}, ID ${id} returned ${value} on the GPU`);
+  }
+  status.textContent = "PASS · CPU and GPU selections stayed bound to views 7 and 8";
+} catch (error) {
+  status.textContent = "FAIL · " + error.message;
+} finally {
+  device?.destroy();
+}
+</script>
+</html>

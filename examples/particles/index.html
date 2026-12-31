@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Drift</title>
+<link rel="stylesheet" href="/site.css">
+<style>
+  .arena { position:relative; background:radial-gradient(ellipse,#153f55,#091f30) }
+  #ring { pointer-events:none; position:absolute; transform:translate(-50%,-50%); border-radius:50%; width:6.25%; aspect-ratio:1; border:2px solid white;
+    box-shadow:0 0 18px #00add8aa, inset 0 0 20px #00add888 }
+  #ring::after { content:""; position:absolute; top:50%; left:50%; width:5px; height:5px; border-radius:50%; transform:translate(-50%,-50%); background:white }
+  #ring.hit { border-color:#ffcc66; box-shadow:0 0 24px #ffbf59aa, inset 0 0 18px #ffbf5980 }
+  .stats { display:grid; grid-template-columns:1fr auto 1fr; margin-bottom:8px }
+  #ticks { text-align:right }
+  #play { min-width:6em }
+  #score { color:var(--amber) }
+  #progress { position:absolute; bottom:0; height:3px; background:var(--blue); width:100% }
+  @media (max-width:540px) {
+    .stats { grid-template-columns:1fr auto }
+    .stats span:first-of-type { display:none }
+  }
+</style>
+<nav aria-label="Examples">
+  <a class="brand" href="/" aria-label="lane home">lane</a>
+  <a href="/">Analytics</a>
+  <a href="/particles/" aria-current="page">Particles</a>
+  <a href="/picking/">Picking</a>
+  <span class="device">WebGPU</span>
+</nav>
+<main>
+<header>
+  <h1>Drift</h1>
+  <div class="row" data-gpu>
+    <button id="reset" class="secondary" disabled>Restart</button>
+    <button id="step" class="secondary" disabled>Step</button>
+    <button id="play" disabled>Play</button>
+  </div>
+</header>
+<div class="bar stats metric" data-gpu>
+  <strong id="score">0 / 160 gold</strong>
+  <span>8,192 particles</span>
+  <span id="ticks">480 steps left</span>
+</div>
+<div class="arena panel" data-gpu>
+  <canvas width="1024" height="512" tabindex="0" aria-label="Particle field. Drag or use arrow keys to steer. Space to play or pause."></canvas>
+  <div id="ring" hidden></div>
+  <div id="progress"></div>
+</div>
+<div class="bar readout">
+  <output>Starting WebGPU…</output>
+  <span class="metric"><span id="cursor"></span>4 bytes per step</span>
+</div>
+<footer>
+  <details>
+    <summary>Execution plan</summary>
+    <p>The CPU sends a four-byte cursor. The GPU draws from the updated 32 KiB buffer and returns only the capture count.</p>
+    <pre></pre>
+  </details>
+  <a href="./verify.html">Browser checks ↗</a>
+</footer>
+</main>
+<script type="module" src="./game.mjs"></script>
+</html>

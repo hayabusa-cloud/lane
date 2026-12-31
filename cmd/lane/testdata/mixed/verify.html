@@ -1,0 +1,186 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane mixed execution check</title>
+<style>pre { white-space: pre-wrap; overflow-wrap: anywhere }</style>
+<a href="../">Dashboard</a>
+<pre>Running…</pre>
+<script type="module">
+import { create } from "./mixed.mjs";
+
+const status = document.querySelector("pre");
+function assert(test, message) {
+  if (!test) throw new Error(message);
+}
+
+// Use exact integers, independently of the code emitted for both targets.
+const word = x => Number(BigInt.asUintN(32, x));
+const mix = (x, y) => word(BigInt(x) * 4294967281n + BigInt(y));
+const clear = x => word((BigInt(x) & ~3n) / 3n + BigInt(x) % 7n);
+const shift = (x, n) => n >= 32 ? 0 : word((BigInt(x) << BigInt(n)) ^ (BigInt(x) >> BigInt(n)) ^ (1n << BigInt(n)));
+
+let device;
+try {
+  const gpu = await navigator.gpu.requestAdapter();
+  device = await gpu.requestDevice();
+  device.pushErrorScope("validation");
+  const open = await create(device);
+  function input(values, usage) {
+    const buffer = device.createBuffer({size: 4 * values.length, usage: usage | GPUBufferUsage.COPY_DST});
+    device.queue.writeBuffer(buffer, 0, new Uint32Array(values));
+    return buffer;
+  }
+  const output = () => device.createBuffer({size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC});
+  const words = [111, 0x80000008, 234];
+  const table = input(words, GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE);
+  const check = device.createBuffer({size: 12, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  let steps = 0;
+  for (const vx of [0, 1, 0x80000000, 0xffffffff])
+  for (const host of [0, 1, 3, 31, 32, 33, 0xffffffff])
+  for (const ok of [true, false]) {
+    const vy = word(BigInt(vx) + 2n);
+    const a = input([vx], GPUBufferUsage.STORAGE), b = input([vy], GPUBufferUsage.STORAGE);
+    const surface = output(), dest = output(), match = output();
+    const v = open({a, b, table, host, ok, index: 2, surface});
+    if (steps === 0) {
+      const flags = ["single", "paired", "viaEqual", "wraps", "atEnd", "shifted",
+        "repeated", "masked", "twiceEach", "constant", "atLimit", "clipped",
+        "conditional", "different", "unmasked", "filled",
+        "atBound", "past", "reversed", "capped"];
+      const quotients = ["quotient", "factored", "viaDivide", "split"];
+      for (const x of [0, 1, 0xffffff80, 0xffffff81, 0xfffffffe, 0xffffffff]) {
+        for (const name of [...flags, ...quotients]) {
+          const test = v.child(name, {x});
+          const [near, value] = await Promise.all([test.results.near, test.results.value]);
+          test.close();
+          if (name !== "single")
+            assert(near === (x === 0 || x > 0xffffff80), name + " distance at " + x);
+          const want = flags.includes(name) ? (x === 0xffffffff) !== (name === "different")
+            : Number(BigInt(x) / 0xffffffffn);
+          assert(value === want, name + " at " + x + " returned " + value);
+        }
+      }
+      const convert = v.child("convert", {value: -1});
+      const shifted = x => word(BigInt(x) + (0xbf800000n << 1n) + (0xc0000000n << 1n));
+      assert(convert.results.valueBits === 0xbf800000, "CPU float bits");
+      assert(await convert.results.offset === -0.5, "float arithmetic after conversion");
+      assert(await convert.results.shifted === shifted(0xbf800000), "GPU shift after bitcast");
+      const field = await convert.results.words;
+      assert(field.length === words.length && words.every((x, i) => field[i] === shifted(x)), "field shift after bitcast");
+      convert.close();
+      const bits = x => new Uint32Array(Float32Array.of(x).buffer)[0];
+      for (const value of [-0, 0.1, -1.5]) {
+        const source = input([bits(value)], GPUBufferUsage.STORAGE);
+        const n = 0xfedcba98;
+        const pack = v.child("pack", {value, n, ok: value > 0});
+        const relay = v.child("relay", {value: source, n});
+        assert(await pack.results.flag === (value <= 0), "packed Boolean");
+        for (const child of [pack, relay]) {
+          assert(await child.results.word === clear(n), "word next to a float");
+          assert(await child.results.bits === bits(value), "float upload changed bits");
+          child.close();
+        }
+        await relay.done;
+        source.destroy();
+      }
+      for (const [x, y] of [[-0, 0], [0, -0], [-0, -0], [0, 0], [-1, 1], [-1, -2], [2, 1]]) {
+        const args = {
+          x: input([bits(x)], GPUBufferUsage.STORAGE),
+          y: input([bits(y)], GPUBufferUsage.STORAGE)
+        };
+        for (const name of ["alone", "shared"]) {
+          const e = v.child(name, args);
+          const r = e.results;
+          assert(await r.low === bits(Math.min(x, y)), name + " minimum");
+          assert(Object.is(await r.high, Math.max(x, y)), name + " maximum");
+          assert(await r.equal === (x === y), "numeric equality");
+          assert(Object.is(await r.negated, -x), "negation");
+          if (name === "shared") {
+            assert(Object.is(await r.left, x) && Object.is(await r.right, y), "input signs");
+          }
+          e.close();
+        }
+        args.x.destroy();
+        args.y.destroy();
+      }
+      for (const n of [1,2,63,64,65,4097,65539]) {
+        const local = Uint32Array.from({length:n}, (_,i) => Math.imul(2654435761,i));
+        local[n-1] = 0;
+        local[0] = 0xffffffff;
+        const buffer = input(local, GPUBufferUsage.STORAGE);
+        const value = [0.25, -1, 2][n%3];
+        const ends = v.child("ends",{local,device:buffer,value});
+        const r = ends.results;
+        const f = value === 0.25 ? value : value < 0 ? -0.5 : 1.5;
+        assert(r.cpu === f && await r.gpu === f, "float bounds");
+        const [sums,bounded] = await Promise.all([r.sums,r.boundedSums]);
+        let a = 0, b = 0;
+        for (let i=0; i<n; i++) {
+          a = (a + local[i]) >>> 0;
+          b = (b + Math.min(Math.max(local[i],i,7),0xfffffffe)) >>> 0;
+          assert(sums[i] === a && bounded[i] === b, "wrapped prefixes at "+i);
+        }
+        for (const target of ["local","device"]) {
+          assert(await r[target+"First"] === 0xfffffffe, "first word "+target);
+          assert(await r[target+"Last"] === (n===1 ? 0xfffffffe : Math.max(n-1,7)), "last word "+target);
+        }
+        ends.close();
+        buffer.destroy();
+      }
+    }
+    const render = v.child("render", {left: a, right: ok ? a : b, dest, match});
+    if (ok) assert(render.cancel("dest"), "missed cancellation");
+    a.destroy();
+    b.destroy();
+
+    // A renderer can submit on this queue immediately, even after cancellation.
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(surface, 0, check, 0, 4);
+    encoder.copyBufferToBuffer(dest, 0, check, 4, 4);
+    encoder.copyBufferToBuffer(match, 0, check, 8, 4);
+    device.queue.submit([encoder.finish()]);
+    const region = v.child("region", {tile: 1, other: 0});
+    v.close();
+
+    const m = mix(vx, vy), x = shift(ok ? m : 0, host), y = mix(m, host);
+    await check.mapAsync(GPUMapMode.READ);
+    const data = new DataView(check.getMappedRange());
+    assert(data.getUint32(0, true) === m, "wrong mixed batch output");
+    assert(data.getUint32(4, true) === mix(vx, ok ? vx : vy), "wrong GPU destination");
+    assert(data.getUint32(8, true) === Number(ok), "wrong Boolean output");
+    check.unmap();
+    assert(await v.results.surface === surface, "wrong buffer receipt");
+    const result = await render.results.dest.catch(error => error.name);
+    assert(result === (ok ? "AbortError" : dest), "wrong receipt after cancellation");
+    assert(await render.results.match === match, "canceled another receipt");
+    surface.destroy();
+    dest.destroy();
+    match.destroy();
+    assert(v.results.off === !ok, "boolean");
+    const fixed = word((BigInt(y) << 1n | BigInt(y) >> 31n) ^ 0xffffffffn);
+    const want = {x, y, z: clear(y), fixed, sample: 234, again: clear(x), same: x === y};
+    for (const [name, expected] of Object.entries(want)) {
+      const got = await v.results[name];
+      assert(got === expected, name + " returned " + got + " for " + vx + ", " + host + ", " + ok);
+    }
+    assert(await region.results.joined === mix(0x80000008, y), "cross-event join");
+    assert(await region.results.pair === mix(0x80000008, 111), "two selected words");
+    assert(await region.results.bit === (host === 3 || host === 31), "bit");
+    await region.ready.press;
+    for (const cell of [0, 3, 31, 32, 33]) {
+      assert(region.child("press", {cell}).results.hit === (cell === 3 || cell === 31), "ready bit");
+    }
+    region.close();
+    steps++;
+  }
+  table.destroy();
+  check.destroy();
+  const err = await device.popErrorScope();
+  if (err) throw err;
+  status.textContent = "PASS " + steps + " CPU/GPU cases with uploads, stores, cancellation and selection";
+} catch (error) {
+  status.textContent = "FAIL " + error.message;
+} finally {
+  device?.destroy();
+}
+</script>

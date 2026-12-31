@@ -1,0 +1,108 @@
+name: Go and browser replay
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # The CLI tests build and run temporary Go applications on each pass.
+      TEST_TIMEOUT: 20m
+      HAS_CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: ['1.27.x', 'stable']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Record tool versions
+        run: |
+          go version
+          node --version
+          uname -smr
+      - name: Check source, modules and build
+        if: matrix.go-version == '1.27.x'
+        run: |
+          gofmt -l . | tee "$RUNNER_TEMP/gofmt.txt"
+          test ! -s "$RUNNER_TEMP/gofmt.txt"
+          go mod tidy -diff
+          go mod verify
+          go vet ./...
+          go vet ./examples/serve.go
+          go build ./...
+      - name: Test and report statement coverage
+        if: matrix.go-version == '1.27.x'
+        run: |
+          go test -timeout "$TEST_TIMEOUT" -coverpkg=./... -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check constant folding for a 32-bit Go build
+        if: matrix.go-version == '1.27.x'
+        # Keep the compiler on amd64 and run its application builder on 386.
+        run: go test -exec 'env GOARCH=386 CGO_ENABLED=0' -run '^TestBuildWordSize$' -count=1 -timeout 120s ./cmd/lane
+      - name: Run the compiler and replay tests on 386
+        if: matrix.go-version == '1.27.x'
+        env:
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+        run: go test -run '^(TestBuildWordSize|TestNestedArguments|TestDeliveryTurn|TestFieldOwnership)$' -count=1 -timeout 120s ./cmd/lane ./internal/webgpu ./internal/host
+      - name: Race test
+        if: matrix.go-version == 'stable'
+        run: go test -timeout "$TEST_TIMEOUT" -race ./...
+      - uses: actions/upload-artifact@v7
+        if: matrix.go-version == '1.27.x'
+        with:
+          name: lane-coverage
+          path: coverage.out
+          if-no-files-found: error
+      - name: Publish main coverage to Codecov
+        if: >-
+          matrix.go-version == '1.27.x' && github.event_name == 'push' &&
+          (!github.event.repository.private || env.HAS_CODECOV_TOKEN == 'true')
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage.out
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  webgpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Run browser checks with SwiftShader
+        run: |
+          google-chrome --version
+          go run ./examples/serve.go -verify google-chrome

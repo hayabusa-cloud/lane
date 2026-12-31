@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Particle checks</title>
+<a href="./">Back to Drift</a>
+<pre>Checking WebGPU…</pre>
+<script type="module">
+import { create, plan } from "./particles.mjs";
+import { renderer, seed } from "./field.mjs";
+import { checkPage, checkRedrawFailure } from "../check-page.mjs";
+
+// Compare the GPU result with ordinary signed coordinate arithmetic.
+function move(p, x, y) {
+  const stream = (p >>> 19) & 2047;
+  const px = ((p & 1023) + 1 + stream % 4) % 1024;
+  const dy = (px+stream) % 256 < 128 ? 1 : -1;
+  const py = ((p >>> 10 & 511) + dy + 512) % 512;
+  const gold = (p >>> 30 & 1) !== 0;
+  const hit = gold && (px-x)**2 + (py-y)**2 <= 1024;
+  return px + 1024*py + stream*2**19 + (hit ? 2**31 : gold ? 2**30 : 0);
+}
+
+async function verify(device) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1024;
+  canvas.height = 512;
+  const open = await create(device), draw = await renderer(device, canvas);
+  const {STORAGE, COPY_SRC, COPY_DST, VERTEX, MAP_READ} = GPUBufferUsage;
+  let expected = seed();
+  const size = expected.byteLength;
+  const make = () => device.createBuffer({size,usage:STORAGE|COPY_SRC|COPY_DST|VERTEX});
+  let field = make(), vertices = make();
+  const check = device.createBuffer({size,usage:COPY_DST|MAP_READ});
+  device.queue.writeBuffer(field, 0, expected);
+  let total = 0;
+  for (const [x,y] of [[512,256],[512,256],[0,0],[1023,511],[234,300]]) {
+    const step = open({x, y, field, vertices});
+    if (step.results.cursor !== x + 1024*y) throw Error("Cursor unavailable on entry");
+    step.close();
+    expected = expected.map(p => move(p,x,y));
+    const count = expected.reduce((sum,p) => sum + (p>>>31),0);
+    total += count;
+    draw(await step.results.vertices);
+    const image = document.createElement("canvas");
+    image.width = 128;
+    image.height = 64;
+    const ctx = image.getContext("2d");
+    ctx.drawImage(canvas,0,0,128,64);
+    if (!ctx.getImageData(0,0,128,64).data.some(v=>v)) throw Error("Empty particle draw");
+    // Full-field readback belongs only to the checker.
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(vertices,0,check,0,size);
+    device.queue.submit([encoder.finish()]);
+    await check.mapAsync(GPUMapMode.READ);
+    const words = new Uint32Array(check.getMappedRange());
+    const bad = expected.findIndex((value,i)=>value!==words[i]);
+    if (bad!==-1) throw Error("Wrong particle at "+bad);
+    check.unmap();
+    if (await step.results.caught !== count) throw Error("Wrong capture count");
+    [vertices,field] = [field,vertices];
+  }
+  if (!total) throw Error("No captures exercised");
+  field.destroy();
+  vertices.destroy();
+  check.destroy();
+}
+
+async function controls(get, until, loseDevice) {
+  const step = get("#step");
+  const ready = () => !step.disabled && step.ariaDisabled !== "true";
+  await until(ready);
+  const canvas = get("canvas"), ring = get("#ring");
+  const bounds = canvas.getBoundingClientRect();
+  function pointer(type, x, options) {
+    canvas.dispatchEvent(new PointerEvent(type, {
+      pointerId:1, pointerType:"touch", isPrimary:true,
+      clientX:bounds.left + x*bounds.width, clientY:bounds.top + bounds.height/2, ...options
+    }));
+  }
+  // Primary pointers from different devices can overlap. Only the drag
+  // owner may steer, including the last position delivered on release.
+  pointer("pointerdown", .25);
+  const held = ring.style.left;
+  pointer("pointermove", .75, {pointerId:2, isPrimary:false});
+  if (ring.style.left !== held) throw Error("Second touch took over");
+  pointer("pointermove", .75, {pointerId:3, pointerType:"pen"});
+  pointer("pointercancel", .75, {pointerId:3, pointerType:"pen"});
+  if (ring.style.left !== held) throw Error("Pen took over");
+  pointer("pointerup", .375);
+  if (ring.style.left === held) throw Error("Lost release position");
+  pointer("pointermove", .25, {pointerType:"mouse"});
+  if (ring.style.left !== held) throw Error("Lost mouse hover");
+  for (const end of ["pointercancel", "lostpointercapture"]) {
+    pointer("pointerdown", .5);
+    pointer(end, .5);
+    const stopped = ring.style.left;
+    pointer("pointermove", .75);
+    if (ring.style.left !== stopped) throw Error("Drag survived " + end);
+  }
+  pointer("pointerdown", .25);
+  get("#reset").click();
+  pointer("pointermove", .75);
+  step.focus({preventScroll:true});
+  if (step.ownerDocument.activeElement !== step) throw Error("Cannot focus Step");
+  const right = () => canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+  right();
+  step.click();
+  if (ready()) throw Error("Step still available during update");
+  step.click();
+  if (!get("#cursor").textContent.includes("530, 256")) throw Error("Late cursor");
+  await until(ready);
+  if (step.ownerDocument.activeElement !== step) throw Error("Step lost focus");
+  if (!get("#ticks").textContent.startsWith("479") || get("pre").textContent !== plan ||
+      !plan.includes("upload 4 bytes, read back 4 bytes")) throw Error("Step or plan missing");
+  // Move once before the second step and again while its result is pending.
+  const first = get("#score").textContent;
+  if (!ring.classList.contains("hit") || !first.includes("(+6)")) throw Error("Missing first capture");
+  right();
+  step.click();
+  if (get(".readout .metric").textContent !== "Cursor (548, 256) · 4 bytes per step" ||
+      get("#score").textContent !== first || ring.classList.contains("hit")) {
+    throw Error("Previous capture followed the new cursor");
+  }
+  right();
+  await until(ready);
+  if (!get("#cursor").textContent.includes("548, 256") || ring.classList.contains("hit") ||
+      !get("#score").textContent.startsWith("8 /") || !get("#score").textContent.includes("(+2)")) {
+    throw Error("Late capture moved with the ring");
+  }
+  get("#play").click();
+  if (!step.disabled) throw Error("Concurrent step allowed");
+  get("#play").click();
+  step.click();
+  get("#reset").click();
+  await until(ready);
+  if (get("#cursor").textContent || get("#score").textContent.includes("+")) throw Error("Stale step after restart");
+  if (!get("#ticks").textContent.startsWith("480") || !get("#score").textContent.startsWith("0 /")) throw Error("Restart failed");
+  // Space on the plan disclosure belongs to the browser.
+  const space = new KeyboardEvent("keydown",{code:"Space",bubbles:true,cancelable:true});
+  if (!get("summary").dispatchEvent(space) || !ready()) throw Error("Space started the game");
+  const left = get("#ring").style.left;
+  get("#play").click();
+  await loseDevice();
+  right();
+  if (get("button:enabled") || get("#ring").style.left !== left) throw Error("Active controls after device loss");
+}
+
+const status = document.querySelector("pre");
+try {
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  device.pushErrorScope("validation");
+  await verify(device);
+  const error = await device.popErrorScope();
+  if (error) throw error;
+  device.destroy();
+  await checkPage(controls);
+  await checkRedrawFailure("#reset");
+  status.textContent = "PASS · 8,192 particles, five updates, rendered pixels, cursor, count, pause and restart";
+} catch(error) { status.textContent = "FAIL "+error.message; }
+</script>
+</html>

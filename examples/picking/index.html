@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lane · Beacon Towers</title>
+<link rel="stylesheet" href="/site.css">
+<style>
+  .stage { position:relative; border-bottom:1px solid var(--line); background:
+    repeating-linear-gradient(30deg,transparent 0 32px,#007d9c10 32px 33px),
+    repeating-linear-gradient(-30deg,transparent 0 32px,#007d9c10 32px 33px), var(--wash) }
+  .board { position:relative; width:clamp(min(100%,480px),64%,640px); margin:auto }
+  canvas { filter:drop-shadow(0 12px 10px #16456330) }
+  #aim, #mark { position:absolute; width:5.5%; aspect-ratio:1; transform:translate(-50%,-50%); border-radius:50%; pointer-events:none }
+  #aim { border:2px solid white; box-shadow:0 0 0 1px var(--navy) }
+  #mark { background:var(--navy); width:2%; border:2px solid white }
+  .tag, .orbit { position:absolute; left:14px }
+  .tag { top:12px; color:var(--ink); pointer-events:none }
+  .orbit { bottom:14px; gap:6px }
+  .orbit button { padding:5px 11px; font-size:1.1rem }
+  .info { display:grid; grid-template-columns:auto 1fr auto; align-items:center; padding:14px 18px; gap:16px; font-size:.94rem }
+  #locks { display:flex; gap:6px; font:600 .9rem var(--mono); color:var(--teal) }
+  #locks span { width:3.2em; padding:7px 0; text-align:center; background:var(--wash); border-radius:4px }
+  output { margin-left:auto }
+  @media(max-width:790px) {
+    .info { grid-template-columns:1fr auto; padding:12px; gap:10px; font-size:.87rem }
+    .beacons { grid-column:1/-1; justify-content:space-between }
+    output { margin:0 }
+    .tag, .orbit { left:8px }
+    .tag { top:6px }
+    .orbit { bottom:8px }
+    .orbit button { padding:4px 9px }
+  }
+</style>
+<nav aria-label="Examples">
+  <a class="brand" href="/" aria-label="lane home">lane</a>
+  <a href="/">Analytics</a>
+  <a href="/particles/">Particles</a>
+  <a href="/picking/" aria-current="page">Picking</a>
+  <span class="device">WebGPU</span>
+</nav>
+<main>
+<header>
+  <h1>Beacon Towers</h1>
+  <div class="row" data-gpu>
+    <button id="reset" class="secondary" disabled>Restart</button>
+    <button id="next" disabled>New view +</button>
+  </div>
+</header>
+<div class="panel">
+  <div class="stage" data-gpu>
+    <div class="board">
+      <canvas width="512" height="384" tabindex="0" aria-label="Towers. Arrow keys to aim and Enter to select."></canvas>
+      <span id="aim" hidden></span><span id="mark" hidden></span>
+    </div>
+    <span class="tag metric"></span>
+    <div class="row orbit">
+      <button id="left" class="secondary" disabled aria-label="Rotate left">↶</button>
+      <button id="right" class="secondary" disabled aria-label="Rotate right">↷</button>
+    </div>
+  </div>
+  <div class="info">
+    <div class="row beacons" data-gpu>
+      <span class="metric">Beacons <b id="score">0 / 3</b></span>
+      <div id="locks"><span>—</span><span>—</span><span>—</span></div>
+    </div>
+    <output>Starting WebGPU…</output>
+    <button id="confirm" data-gpu disabled>Confirm selection</button>
+  </div>
+</div>
+<div class="bar readout">
+  <span data-gpu>Drag to orbit. Use arrows and Enter to pick.</span>
+  <span class="metric">4 bytes per pick</span>
+</div>
+<footer>
+  <details>
+    <summary>Execution plan</summary>
+    <p>The GPU returns one visible ID. Confirmation waits for that same ID, even if you change views.</p>
+    <pre></pre>
+  </details>
+  <a href="./verify.html">Browser checks ↗</a>
+</footer>
+</main>
+<script type="module">
+import { renderer } from "./scene.mjs";
+import { plan } from "./picking.mjs";
+import { connect, on, signal, stop } from "../preview.mjs";
+
+const get = selector => document.querySelector(selector);
+const canvas = get("canvas"), aim = get("#aim"), output = get("output"), confirm = get("#confirm");
+const next = get("#next"), reset = get("#reset"), mark = get("#mark");
+const locks = [...document.querySelectorAll("#locks span")];
+
+async function start(device) {
+  const draw = await renderer(device);
+  if (signal.aborted) return;
+  const claimed = new Set();
+  let scene, number, angle, x, y, active, drag;
+
+  function point(a,b) {
+    x = Math.max(0,Math.min(511,Math.floor(a)));
+    y = Math.max(0,Math.min(383,Math.floor(b)));
+    aim.style.left = x/512*100 + "%";
+    aim.style.top = y/384*100 + "%";
+  }
+  function render() {
+    // Closing the old view permits ID texture reuse. A pending probe
+    // already submitted its copy and can still open its confirmation.
+    scene?.close();
+    scene = draw(canvas, number, angle, claimed.has(number));
+    get(".tag").textContent = "View " + number + " · " + angle + "°";
+    mark.hidden = true;
+  }
+  function setAngle(value) {
+    const degrees = (value % 360 + 360) % 360;
+    if (degrees === angle) return;
+    angle = degrees;
+    render();
+  }
+  function rotate(by) {
+    drag = undefined;
+    setAngle(angle + by);
+  }
+  function clearSelection() {
+    active?.probe.cancel("preview");
+    active?.probe.close();
+    active = undefined;
+    mark.hidden = true;
+    confirm.disabled = true;
+  }
+  signal.addEventListener("abort", () => {
+    clearSelection();
+    scene?.close();
+  }, {once:true});
+  async function pick() {
+    if (claimed.size === 3 || claimed.has(number)) return;
+    clearSelection();
+    const probe = scene.probe(x,y);
+    active = {probe, number, target:scene.target};
+    mark.style.left = aim.style.left;
+    mark.style.top = aim.style.top;
+    mark.hidden = false;
+    output.value = "Reading view " + number + "…";
+    try {
+      const [id] = await Promise.all([probe.results.preview, probe.ready.confirm]);
+      if (active?.probe !== probe) return;
+      if (!id) {
+        clearSelection();
+        output.value = "Try the gold roof.";
+        return;
+      }
+      confirm.disabled = false;
+      output.value = "Block " + id + " · view " + active.number;
+    } catch (error) {
+      if (active?.probe === probe) stop(error);
+    }
+  }
+  on(confirm, "click", () => {
+    const {probe, number:source, target} = active;
+    const accepted = probe.child("confirm");
+    const id = accepted.results.id;
+    accepted.close();
+    clearSelection();
+    if (id !== target) {
+      output.value = "Block " + id + " isn’t gold. Try again.";
+      return;
+    }
+    locks[claimed.size].textContent = id;
+    claimed.add(source);
+    get("#score").textContent = claimed.size + " / 3";
+    if (source === number) render();
+    next.disabled = claimed.size === 3;
+    output.value = "Confirmed block " + id + " from view " + source + "." +
+      (next.disabled ? " All beacons lit!" : "");
+  });
+
+  on(canvas, "pointerdown", event => {
+    if (drag || !event.isPrimary || event.button !== 0) return;
+    canvas.focus({preventScroll:true});
+    if (event.isTrusted) canvas.setPointerCapture(event.pointerId);
+    drag = {id:event.pointerId, x:event.clientX, y:event.clientY, angle, moved:false};
+  });
+  function cancelDrag(event) {
+    if (drag?.id === event.pointerId) drag = undefined;
+  }
+  function track(event) {
+    if (drag?.id !== event.pointerId) return;
+    // A release can be the first event past the five-pixel tap radius.
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (drag.moved || dx*dx + dy*dy >= 25) {
+      drag.moved = true;
+      setAngle(drag.angle + Math.round(dx*180/canvas.clientWidth));
+    }
+    if (event.type !== "pointerup") return;
+    const tap = !drag.moved && event.button === 0;
+    drag = undefined;
+    if (!tap) return;
+    const r = canvas.getBoundingClientRect();
+    point((event.clientX-r.left)*512/r.width, (event.clientY-r.top)*384/r.height);
+    return pick();
+  }
+  on(canvas, "pointermove", track);
+  on(canvas, "pointerup", track);
+  on(canvas, "pointercancel", cancelDrag);
+  on(canvas, "lostpointercapture", cancelDrag);
+  on(canvas, "keydown", event => {
+    if (event.key === "Enter" && !event.repeat) return pick();
+    const delta = {ArrowUp:[0,-10], ArrowDown:[0,10], ArrowLeft:[-10,0], ArrowRight:[10,0]}[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    point(x+delta[0],y+delta[1]);
+  });
+  function change(view) {
+    // An unfinished press ends with the view. An issued probe keeps its ID.
+    drag = undefined;
+    number = view;
+    angle = 45;
+    point(256,163);
+    render();
+  }
+  function restart() {
+    clearSelection();
+    claimed.clear();
+    for (const slot of locks) slot.textContent = "—";
+    get("#score").textContent = "0 / 3";
+    output.value = "Select the gold roof.";
+    next.disabled = false;
+    change(7);
+  }
+  on(reset, "click", restart);
+  on(next, "click", () => {
+    change(number + 1);
+    if (!active) output.value = "Select the gold roof.";
+  });
+  on(get("#left"), "click", () => rotate(-30));
+  on(get("#right"), "click", () => rotate(30));
+  get("#left").disabled = get("#right").disabled = reset.disabled = false;
+  restart();
+  aim.hidden = false;
+}
+try {
+  get("pre").textContent = plan;
+  const device = await connect();
+  await start(device);
+} catch (error) { stop(error); }
+</script>
+</html>

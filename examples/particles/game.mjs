@@ -13,7 +13,7 @@ const scoreLabel = get("#score"), ticksLabel = get("#ticks"), progressBar = get(
 const cursorLabel = get("#cursor");
 
 async function start(device) {
-  const open = await create(device);
+  const open = await create(device, signal);
   if (signal.aborted) return;
   const draw = await renderer(device, canvas, signal);
   if (signal.aborted) return;

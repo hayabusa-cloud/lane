@@ -9,7 +9,7 @@
 <script type="module">
 import { renderer } from "./scene.mjs";
 import { plan } from "./picking.mjs";
-import { checkCanceledSetup, checkDevice, checkPage, checkRedrawFailure, requestAdapter } from "../check-page.mjs";
+import { checkCanceledSetup, checkDevice, checkPage, checkRedrawFailure, checkStartupExit, requestAdapter } from "../check-page.mjs";
 
 async function play(get, until, loseDevice) {
   const next = get("#next");
@@ -145,6 +145,7 @@ const status = document.querySelector("pre");
 try {
   const adapter = await requestAdapter();
   await checkDevice(adapter, verify);
+  await checkStartupExit("createRenderPipelineAsync", "createBuffer");
   await checkPage(play);
   await checkRedrawFailure("#next");
   status.textContent = ["PASS", adapter.info.vendor, adapter.info.architecture,

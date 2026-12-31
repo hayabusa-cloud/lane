@@ -119,7 +119,7 @@ async function start(device) {
   const handlers = [];
   for (const program of programs) {
     if (signal.aborted) return;
-    handlers.push(await program.module.create(device));
+    handlers.push(await program.module.create(device, signal));
   }
   if (signal.aborted) return;
   let serial = 7, open, pending;

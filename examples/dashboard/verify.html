@@ -11,7 +11,7 @@ import { create, plan } from "./dashboard.mjs";
 import * as details from "./details.mjs";
 import * as pinned from "./pinned.mjs";
 import { histogram, samples } from "./histogram.mjs";
-import { checkCanceledSetup, checkDevice, checkPage, requestAdapter } from "./check-page.mjs";
+import { checkCanceledSetup, checkDevice, checkPage, checkStartupExit, requestAdapter } from "./check-page.mjs";
 const timing = new URLSearchParams(location.search).has("measure");
 
 // Handwritten baseline for one comparison, one four-byte copy and one map.
@@ -103,6 +103,7 @@ try {
   const adapter = await requestAdapter();
   const checks = await checkDevice(adapter, verify);
   if (!timing) {
+    await checkStartupExit("createComputePipelineAsync", "createShaderModule");
     await checkPage(async (get, until) => {
       await until(() => !get("#next").disabled);
       const modes = get(".modes").children;

@@ -8,7 +8,7 @@
 <script type="module">
 import { create, plan } from "./particles.mjs";
 import { renderer, seed } from "./field.mjs";
-import { checkCanceledSetup, checkDevice, checkPage, checkRedrawFailure, countReleases, requestAdapter } from "../check-page.mjs";
+import { checkCanceledSetup, checkDevice, checkPage, checkRedrawFailure, checkStartupExit, countReleases, requestAdapter } from "../check-page.mjs";
 
 // Compare the GPU result with ordinary signed coordinate arithmetic.
 function move(p, x, y) {
@@ -206,6 +206,9 @@ const status = document.querySelector("pre");
 try {
   const adapter = await requestAdapter();
   await checkDevice(adapter, verify);
+  // The third scope completes validation of the first serial pipeline.
+  await checkStartupExit("popErrorScope", "createShaderModule", 3);
+  await checkStartupExit("getCompilationInfo", "createRenderPipelineAsync");
   await checkPage(controls);
   await checkExit();
   await checkRedrawFailure("#reset");

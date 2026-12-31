@@ -51,6 +51,56 @@ export async function checkCanceledSetup(device, setup) {
   throw Error("Renderer finished after cancellation");
 }
 
+// Run the page's own startup in a fresh realm. Interrupt a successful wait
+// before the renderer resumes, then wait for the entry module to finish.
+export async function checkStartupExit(wait, next, occurrence = 1) {
+  const html = await (await fetch("./")).text();
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  document.body.append(frame);
+  try {
+    const page = frame.contentDocument, win = frame.contentWindow;
+    const gpu = win.GPUDevice.prototype;
+    const owner = wait in gpu ? gpu : win.GPUShaderModule.prototype;
+    const run = owner[wait], destroy = gpu.destroy;
+    let interrupted = false, releases = 0, lost, late = false;
+    gpu.destroy = function() {
+      releases++;
+      lost = this.lost;
+      destroy.call(this);
+    };
+    owner[wait] = function(...args) {
+      const pending = run.apply(this, args);
+      if (--occurrence === 0) pending.then(() => {
+        interrupted = true;
+        gpu[next] = () => { late = true; throw Error(next); };
+        win.dispatchEvent(new PageTransitionEvent("pagehide"));
+      }, () => {});
+      return pending;
+    };
+
+    // Scripts inserted by innerHTML are inert. Start the module once and
+    // observe completion even when its top-level await outlives page load.
+    page.documentElement.innerHTML = html;
+    const entry = page.querySelector('script[type="module"]');
+    const script = page.createElement("script");
+    script.type = "module";
+    const start = entry.src ? `await import(${JSON.stringify(entry.src)});` : entry.textContent;
+    await new Promise((resolve, reject) => {
+      win.finished = resolve;
+      win.onerror = message => reject(Error(message));
+      script.onerror = () => reject(Error("Could not load the example"));
+      script.textContent = start + "\nwindow.finished();";
+      entry.replaceWith(script);
+    });
+    if (!interrupted || releases !== 1) throw Error("Expected one release during " + wait);
+    if (late) throw Error("Called " + next + " after page exit");
+    if ((await lost).reason !== "destroyed") throw Error("Unexpected device loss during " + wait);
+  } finally {
+    frame.remove();
+  }
+}
+
 // Count every call and always forward it to the real device.
 export function countReleases(device) {
   const destroy = device.destroy.bind(device);

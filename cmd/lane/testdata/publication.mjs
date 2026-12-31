@@ -222,6 +222,28 @@ const serial = (await load("serial")).create;
   }), /constructor refused/);
 }
 
+// Cancellation belongs to one setup. Stop before the next shader or
+// before publishing the constructor if the final group was in flight.
+const batched = (await load("pipelines")).create;
+for (const [build, stops] of [[serial, [0, 1, 2, jobs.length]], [batched, [0, 32, 64, 65]]]) {
+  for (const stop of stops) {
+    const session = new AbortController();
+    let issued = 0;
+    const gpu = {
+      ...device,
+      createShaderModule({code}) {
+        if (++issued === stop) queueMicrotask(() => session.abort());
+        return code;
+      },
+      createComputePipeline() { return {}; }
+    };
+    if (stop === 0) session.abort();
+    await assert.rejects(build(gpu, session.signal), error => error === session.signal.reason);
+    assert.equal(issued, stop);
+    assert.equal(typeof await build(gpu), "function");
+  }
+}
+
 // A successful pipeline can still have a pending validation result.
 const validation = Promise.withResolvers();
 let firstScope = true;

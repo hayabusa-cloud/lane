@@ -7,7 +7,7 @@
 import { create } from "./picking.mjs";
 
 export async function renderer(device, signal) {
-  const open = await create(device);
+  const open = await create(device, signal);
   signal?.throwIfAborted();
   const format = navigator.gpu.getPreferredCanvasFormat();
   const shader = device.createShaderModule({code: `

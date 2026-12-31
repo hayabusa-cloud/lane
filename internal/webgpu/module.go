@@ -143,6 +143,11 @@ func (f *features) groupRequests(g *program.Graph, ports []int) {
 // so the browser needs no request queue or scheduling loop.
 const pipelineBatchSize = 32
 
+// Cancellation belongs to one create call, even when the device is shared.
+// Check each successful wait before starting more work or returning open.
+const checkSetup = "  signal?.throwIfAborted();\n"
+const pipelineEnd = ";\n" + checkSetup
+
 // Each batch binds names in request order, regardless of completion order.
 type pipelines struct {
 	serial bool
@@ -156,7 +161,7 @@ func (p *pipelines) begin(name, label string, count, bytes int) *strings.Builder
 		p.code = new(strings.Builder)
 		p.code.Grow(512)
 	} else if p.serial {
-		p.code.WriteString(";\n")
+		p.code.WriteString(pipelineEnd)
 	} else if len(p.names)%pipelineBatchSize == 0 {
 		p.ends = append(p.ends, p.code.Len())
 	} else {
@@ -179,7 +184,7 @@ func (p *pipelines) emit(parts fragments) fragments {
 	}
 	code := p.code.String()
 	if p.serial {
-		return append(parts, code, ";\n")
+		return append(parts, code, pipelineEnd)
 	}
 	names, start := p.names, 0
 	for _, end := range p.ends {
@@ -191,9 +196,9 @@ func (p *pipelines) emit(parts fragments) fragments {
 
 func appendBatch(parts fragments, names []string, code string) fragments {
 	if len(names) == 1 {
-		return append(parts, "  const ", names[0], " = await ", code, ";\n")
+		return append(parts, "  const ", names[0], " = await ", code, pipelineEnd)
 	}
-	return append(parts, "  const [", strings.Join(names, ", "), "] = await Promise.all([\n    ", code, "\n  ]);\n")
+	return append(parts, "  const [", strings.Join(names, ", "), "] = await Promise.all([\n    ", code, "\n  ])", pipelineEnd)
 }
 
 // Options affect module packaging and initialization, leaving placement intact.
@@ -316,7 +321,7 @@ const arrayType = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag
 		}
 	}
 	defs.writeFunctions(&s, code.String())
-	s.WriteString("\nexport async function create(device) {\n")
+	s.WriteString("\nexport async function create(device, signal = undefined) {\n" + checkSetup)
 	// All events use this device. Pipelines check their own storage bounds.
 	if maxReadback > 0 {
 		fmt.Fprintf(&s, "  if (device.limits.maxBufferSize < %d) throw new RangeError('readback exceeds device limits');\n", maxReadback)

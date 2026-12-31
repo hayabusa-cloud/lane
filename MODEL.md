@@ -55,6 +55,8 @@ Reuse the function returned by `create`. By default, each call requests WebGPU p
 
 If a target loses the device during concurrent pipeline creation, try `go run ./cmd/lane build -serial-pipelines ./examples/parallel`. This uses the synchronous WebGPU constructor and waits for each pipeline's error scopes before starting the next. The first rejection stops setup. A synchronous call can block the browser thread during initialization. Both modes emit the same shaders, event handlers and dispatch order. A device lost after startup still requires a fresh device and a new call to `create`.
 
+To cancel startup, pass an optional `AbortSignal` to `create(device, signal)`. It checks the signal on entry and after each successful batch or serial pipeline. If aborted, it rejects with the signal's reason. Work already in flight can finish or fail first. Cancellation leaves the device, other calls to `create` and previously returned functions usable.
+
 The [dashboard console example](README.md#web-page--share-a-result-with-later) uses the following calls. The application supplies `left` and `right` as separate GPU buffers.
 
 | Browser call | Effect on this view |

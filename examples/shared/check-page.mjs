@@ -24,9 +24,9 @@ export async function checkPage(run) {
     const page = frame.contentDocument;
     const get = selector => page.querySelector(selector);
     // The module can still be waiting for a device when the document loads.
-    function until(test) {
+    async function until(test) {
       function check() {
-        if (page.body.classList.contains("plan-only")) throw Error(get("output").value);
+        if (page.body.matches(".plan-only, .stopped")) throw Error(get("output").value);
         return test();
       }
       if (check()) return;
@@ -52,13 +52,14 @@ export async function checkPage(run) {
       const context = get("canvas").getContext("webgpu");
       const {device} = context.getConfiguration();
       const before = get("output").value;
+      // Losing the device must reject the wait even as its condition becomes true.
+      const failure = until(() => !page.body.classList.contains("ready")).catch(error => error.message);
       device.destroy();
-      await until(() => !page.body.classList.contains("ready"));
       // A pending map can reject before device.lost settles.
-      const message = get("output").value;
+      const message = await failure;
       await device.lost;
       if (!message || message === before || get("output").value !== message ||
-          get(".plan-only") || !get("pre").textContent) {
+          page.body.matches(".ready, .plan-only") || !get("pre").textContent) {
         throw Error("Expected a stable error and plan after device loss");
       }
     }

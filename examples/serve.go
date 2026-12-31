@@ -217,10 +217,15 @@ func (c browserChecks) verify(browser string, software bool, target, pin string)
 	args := []string{"--headless", "--dump-dom", "--no-first-run", "--disable-background-networking", "--disable-component-update", "--ignore-certificate-errors-spki-list=" + pin}
 	if software {
 		args = append(args, "--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader")
-		if runtime.GOOS == "linux" {
+		switch runtime.GOOS {
+		case "linux":
 			// Chromium selects its Vulkan implementation separately from
 			// the WebGPU adapter. Use SwiftShader for both on headless Linux.
 			args = append(args, "--enable-features=Vulkan", "--use-vulkan=swiftshader")
+		case "windows":
+			// SwiftShader handles WebGPU. Use WARP for ANGLE so canvas
+			// compositing also works without a hardware GPU.
+			args = append(args, "--use-angle=d3d11-warp")
 		}
 	}
 	cmd := exec.CommandContext(ctx, browser, append(args, target)...)

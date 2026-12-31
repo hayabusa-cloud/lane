@@ -30,11 +30,10 @@ export function on(target, type, action) {
 export function stop(error) {
   if (signal.aborted) return;
   // Hide the empty play area only if the page never acquired a device.
-  if (!document.body.classList.contains("ready")) {
+  if (!document.body.classList.replace("ready", "stopped")) {
     document.body.classList.add("plan-only");
     document.querySelector("details").open = true;
   }
-  document.body.classList.remove("ready");
   for (const button of document.querySelectorAll("button")) button.disabled = true;
   document.querySelector("output").value = error.message;
   session.abort();

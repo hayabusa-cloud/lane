@@ -61,7 +61,7 @@ func NewTimeline(g *program.Graph, seed map[string]any) (*Timeline, error) {
 		if b := &r.bindings[c.Input]; b.need != unused {
 			slot = b.slot
 			// The seed and committed successors are already private.
-			b.step = noStep
+			b.evaluate = false
 		}
 		t.state[i] = carry{slot: slot, next: next, value: snapshot(x)}
 	}

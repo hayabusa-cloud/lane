@@ -53,7 +53,7 @@ type binding struct {
 	readers         uint32
 	need            demand
 	publish, shared bool
-	step            evaluation
+	evaluate        bool
 }
 
 func (b *binding) needLength(inherited bool) {
@@ -73,14 +73,6 @@ func (b *binding) addReader() {
 		b.readers++
 	}
 }
-
-type evaluation uint8
-
-const (
-	noStep evaluation = iota
-	forIndex
-	afterChecks
-)
 
 func prepare(g *program.Graph) (*replay, error) {
 	r := &replay{g: g, bindings: make([]binding, len(g.Nodes)), layouts: make([]layout, len(g.Events))}
@@ -125,7 +117,6 @@ func prepare(g *program.Graph) (*replay, error) {
 				r.bindings[j].needLength(g.Nodes[j].Event != n.Event)
 			}
 			if n.Op == program.Length {
-				b.step = noStep
 				continue
 			}
 		}
@@ -134,15 +125,10 @@ func prepare(g *program.Graph) (*replay, error) {
 		for j := range n.Dependencies {
 			arg := &r.bindings[j]
 			arg.shared, arg.need = arg.need == fullValue, fullValue
-			local := g.Nodes[j].Event == n.Event
 			// Descendants can pull a deferred expression repeatedly.
 			// Once the owner saves its words, the pull stops there.
-			if g.Nodes[j].Shape == program.Words && (!local || deferred) {
+			if g.Nodes[j].Shape == program.Words && (g.Nodes[j].Event != n.Event || deferred) {
 				arg.readers = retainedField
-			}
-			// Trace computed indices through local field parameters too.
-			if local && (b.step == forIndex || n.Op == program.Index && j == n.Other) {
-				arg.step = forIndex
 			}
 		}
 		// Reserve both ranges before assigning the remaining slots.
@@ -154,20 +140,12 @@ func prepare(g *program.Graph) (*replay, error) {
 			}
 			l.slots++
 		}
-		switch n.Op {
-		case program.Guard:
-			b.step = noStep
-		case program.Source, program.Field:
+		if n.Op == program.Source || n.Op == program.Field {
 			// Local operations can read a source loan directly. Capture
 			// its words only if a reader survives evaluation.
-			b.step = noStep
-			if materialize && (n.Op != program.Source || b.readers != 0) {
-				b.step = afterChecks
-			}
-		default:
-			if b.step != forIndex {
-				b.step = afterChecks
-			}
+			b.evaluate = materialize && (n.Op != program.Source || b.readers != 0)
+		} else {
+			b.evaluate = n.Op != program.Guard
 		}
 	}
 	for i := range g.Nodes {
@@ -200,11 +178,15 @@ func (o *Occurrence) operand(id int) (any, []*Occurrence) {
 	return s.value, s.owners
 }
 
-func (o *Occurrence) source(id int) *sample {
+func (o *Occurrence) owner(id int) *Occurrence {
 	for o.event != o.g.Nodes[id].Event {
 		o = o.parent()
 	}
-	return &o.values[o.bindings[id].slot]
+	return o
+}
+
+func (o *Occurrence) source(id int) *sample {
+	return &o.owner(id).values[o.bindings[id].slot]
 }
 
 func (r *replay) checkInput(i int, x any) error {
@@ -304,7 +286,7 @@ func (a *admission) check(inputs map[string]any, state []carry) error {
 			}
 			continue
 		case program.Field:
-			if b.step == noStep {
+			if !b.evaluate {
 				continue
 			}
 			domain, err := o.checkField(i)
@@ -329,35 +311,123 @@ func (a *admission) check(inputs map[string]any, state []carry) error {
 				}
 			}
 		case program.Index:
-			index := o.source(n.Other).value.(uint32)
 			domain, err := o.checkField(n.From)
 			if err != nil {
 				return err
 			}
+			word := o.source(n.Other)
+			if word.value == nil {
+				o.resolve(n.Other, fullValue)
+			}
+			index := word.value.(uint32)
 			count := domain.length()
 			if uint64(index) >= uint64(count) {
 				return fmt.Errorf("word index %d out of range for %s (length %d)", index, o.g.OperandLabel(n.From), count)
 			}
 		}
-		switch b.step {
-		case forIndex:
-			o.compute(i, n, s)
-		case afterChecks:
-			if a.pending == nil {
-				a.pending = nodes[pos:]
-			}
+		if b.evaluate && a.pending == nil {
+			a.pending = nodes[pos:]
 		}
 	}
 	return nil
+}
+
+// Resolve a missing domain or value in operand order. Only domain checks
+// can fail. Unwind every return link on failure, including in ancestors
+// that can still admit another child.
+func (o *Occurrence) resolve(root int, need demand) error {
+	i := root
+	var err error
+	for {
+		n := &o.g.Nodes[i]
+		if err == nil {
+			if owner, j := o.descend(i, n, need); owner != nil {
+				o, i = owner, j
+				continue
+			}
+		}
+		b := o.bindings[i]
+		s := &o.values[b.slot]
+		parent := int(s.field)
+		s.field = uint(b.readers)
+		caller := o
+		if child, ok := s.value.(*Occurrence); ok {
+			caller, s.value = child, nil
+		}
+		if err == nil {
+			switch {
+			case need == lengthOnly:
+				err = o.checkOperands(i, n, s)
+			case n.Op == program.Field:
+				o.applyField(n, s)
+				if b.readers == retainedField && !b.evaluate {
+					o.releaseOperands(n)
+				}
+			default:
+				o.compute(i, n, s)
+			}
+		}
+		if i == root {
+			return err
+		}
+		o, i = caller, parent
+	}
+}
+
+// An unfinished operand can save its consumer in the reader count slot.
+// Across events it also saves the caller in place of the missing value.
+// Resuming a consumer rechecks at most two operands.
+func (o *Occurrence) descend(i int, n *program.Node, need demand) (*Occurrence, int) {
+	for j := range n.Dependencies {
+		if need == lengthOnly && n.Parameter && j == n.Other {
+			break
+		}
+		owner := o.owner(j)
+		arg := &owner.values[o.bindings[j].slot]
+		_, domainOnly := arg.value.(*sample)
+		if arg.value != nil && (need == lengthOnly || !domainOnly) {
+			continue
+		}
+		arg.field = uint(i)
+		if owner != o {
+			arg.value = o
+		}
+		return owner, j
+	}
+	return nil, -1
+}
+
+// Later children read the cached field. Its exclusive local operands
+// now need only their lengths. An ancestor can still serve other children.
+func (o *Occurrence) releaseOperands(n *program.Node) {
+	for j := range n.Dependencies {
+		arg := &o.g.Nodes[j]
+		b := o.bindings[j]
+		if arg.Event == o.event && arg.Shape == program.Words && !b.shared {
+			o.values[b.slot].keepLength()
+		}
+	}
 }
 
 func (a *admission) finish(bindings []program.Binding) *Occurrence {
 	o := a.o
 	// Finish the remaining work in declaration order before delivery.
 	for _, i := range a.pending {
-		if b := o.bindings[i]; b.step == afterChecks {
-			o.compute(i, &o.g.Nodes[i], &o.values[b.slot])
+		b := o.bindings[i]
+		if !b.evaluate {
+			continue
 		}
+		n, s := &o.g.Nodes[i], &o.values[b.slot]
+		// A bound may have consumed a field's last words. Other sources
+		// and fields still hold a loan, a checked domain or an array.
+		if n.Shape == program.Words {
+			if s.value == nil && n.Op != program.Store {
+				continue
+			}
+		} else if s.value != nil {
+			continue // already computed for a bound
+		}
+		o.compute(i, n, s)
 	}
 	// In-place transforms can leave several slots pointing at one array.
 	l := o.layouts[o.event]
@@ -424,7 +494,7 @@ func (o *Occurrence) storeField(from int, dst *sample) {
 		// across their commits, copying a caller's input on first use.
 		b := o.bindings[from]
 		src := &o.values[b.slot]
-		if o.g.Nodes[from].Op == program.Source && b.step == noStep && src.field&borrowedField == 0 {
+		if o.g.Nodes[from].Op == program.Source && !b.evaluate && src.field&borrowedField == 0 {
 			src.value = slices.Clone(xs)
 		}
 		src.field |= borrowedField
@@ -448,41 +518,41 @@ func (s *sample) keepLength() {
 	s.value = nil
 }
 
-// Check operands without running kernels. A shared expression caches
-// the first sample with words. Its original input may already be gone.
+// A checked field points directly to a sample with words. Its original
+// input may already be gone behind a materialized parent.
+func (s *sample) domain() *sample {
+	if first, ok := s.value.(*sample); ok {
+		return first
+	}
+	return s
+}
+
 func (o *Occurrence) checkField(i int) (*sample, error) {
-	n := &o.g.Nodes[i]
-	for o.event != n.Event {
-		o = o.parent()
-	}
-	b := o.bindings[i]
-	s := &o.values[b.slot]
-	switch x := s.value.(type) {
-	case []uint32:
-		return s, nil
-	case *sample:
-		return x, nil
-	}
-	first, err := o.checkField(n.From)
-	if err != nil {
-		return nil, err
-	}
-	if n.Other >= 0 && !n.Parameter {
-		other, err := o.checkField(n.Other)
-		if err != nil {
+	o = o.owner(i)
+	s := &o.values[o.bindings[i].slot]
+	if s.value == nil {
+		if err := o.resolve(i, lengthOnly); err != nil {
 			return nil, err
 		}
+	}
+	return s.domain(), nil
+}
+
+func (o *Occurrence) checkOperands(i int, n *program.Node, s *sample) error {
+	first := o.source(n.From).domain()
+	if n.Other >= 0 && !n.Parameter {
+		other := o.source(n.Other).domain()
 		if first.length() != other.length() {
-			return nil, errors.New(o.g.DomainOp(i) + " requires equal lengths")
+			return errors.New(o.g.DomainOp(i) + " requires equal lengths")
 		}
 	}
 	if n.Bulk != "" && first.length() == 0 {
-		return nil, errors.New("collective requires a nonempty field")
+		return errors.New("collective requires a nonempty field")
 	}
-	if b.shared {
-		s.value = first
-	}
-	return first, nil
+	// Even an unshared collective is checked at its declaration and
+	// again when a consumer needs its extent.
+	s.value = first
+	return nil
 }
 
 // Only the sole word consumer of a local expression can take its array.
@@ -494,23 +564,24 @@ func (o *Occurrence) canReuse(i int) bool {
 
 // Pull a checked field once at the declaring occurrence.
 func (o *Occurrence) field(i int) []uint32 {
-	n := &o.g.Nodes[i]
-	for o.event != n.Event {
-		o = o.parent()
-	}
+	o = o.owner(i)
 	s := &o.values[o.bindings[i].slot]
 	if xs, ok := s.value.([]uint32); ok {
 		return xs
 	}
-	xs := o.field(n.From)
+	o.resolve(i, fullValue)
+	return s.value.([]uint32)
+}
+
+func (o *Occurrence) applyField(n *program.Node, s *sample) {
+	xs := o.source(n.From).value.([]uint32)
 	var ys []uint32
 	if n.Other >= 0 && !n.Parameter {
-		ys = o.field(n.Other)
+		ys = o.source(n.Other).value.([]uint32)
 	}
 	if n.Bulk != "" {
-		out := collective(n, xs, ys)
-		s.value = out
-		return out
+		s.value = collective(n, xs, ys)
+		return
 	}
 	switch {
 	case o.canReuse(n.From):
@@ -537,7 +608,6 @@ func (o *Occurrence) field(i int) []uint32 {
 			out[i] = n.Word(x, 0)
 		}
 	}
-	return out
 }
 
 // Keep the reference output separate from both inputs, even when

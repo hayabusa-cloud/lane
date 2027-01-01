@@ -6,6 +6,7 @@ package host_test
 
 import (
 	"errors"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -113,8 +114,11 @@ func TestChildFieldDemand(t *testing.T) {
 		return v
 	}
 	bad := open(3)
-	if c, err := bad.Child("choose", map[string]any{"z": []uint32{4, 5}}); c != nil || err == nil || err.Error() != "Zip requires equal lengths" {
-		t.Fatal("expected the child to reject the parent pair", c, err)
+	// Retrying must see the same invalid pair in the parent.
+	for range 2 {
+		if c, err := bad.Child("choose", map[string]any{"z": []uint32{4, 5}}); c != nil || err == nil || err.Error() != "Zip requires equal lengths" {
+			t.Fatal("expected the child to reject the parent pair", c, err)
+		}
 	}
 	other, err := bad.Child("other", nil)
 	if err != nil {
@@ -150,6 +154,148 @@ func TestChildFieldDemand(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatal("evaluations of the parent field", calls)
+	}
+}
+
+func TestDeferredFieldDepth(t *testing.T) {
+	const steps = 128
+	var calls, frames int
+	g, err := program.Link(func(v lane.Event) {
+		add := func(x, y uint32) uint32 { return x + y }
+		x := lane.CPUInput[[]uint32](v, "x")
+		field := lane.Each(func(x uint32) uint32 {
+			calls++
+			var pcs [steps]uintptr
+			frames = runtime.Callers(0, pcs[:])
+			return x
+		}, x)
+		for range steps {
+			field = lane.Zip(add, x, field)
+		}
+		c := v.Child("read")
+		field = lane.Zip(add, field, lane.CPUInput[[]uint32](c, "y"))
+		for range steps {
+			field = lane.Scan(field)
+		}
+		lane.Now(c, "out", field)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := host.Start(&g, map[string]any{"x": []uint32{1, 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A rejected child can check the parent's domain without pulling words.
+	if _, err := v.Child("read", map[string]any{"y": []uint32{1}}); err == nil || err.Error() != "Zip requires equal lengths" || calls != 0 {
+		t.Fatal(err, calls)
+	}
+	for _, y := range []uint32{3, 5} {
+		c, err := v.Child("read", map[string]any{"y": []uint32{y, 0}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := steps + 1 + y
+		overwriteField(t, c, "out", first, 2*(steps+1)+steps*first)
+	}
+	if calls != 2 || frames == steps {
+		t.Fatalf("parent kernel ran %d times with %d frames", calls, frames)
+	}
+}
+
+func TestDeferredFieldLastUse(t *testing.T) {
+	for _, scan := range []bool{false, true} {
+		g, err := program.Link(func(root lane.Event) {
+			v := root.Child("view")
+			x := lane.CPUInput[[]uint32](v, "x")
+			if scan {
+				x = lane.Scan(x)
+			}
+			words := lane.Each(func(x uint32) uint32 { return x + 1 }, x)
+			sum := lane.Reduce(func(x, y uint32) uint32 { return x + y }, words)
+			lane.Now(v, "pick", lane.At(lane.CPUInput[[]uint32](v, "table"), sum))
+			c := v.Child("read")
+			lane.Now(c, "size", lane.Len(lane.Require(c, x)))
+			lane.Store(c, "out", words)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := host.Start(&g, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table := []uint32{0, 0, 0, 7, 8}
+		args := map[string]any{"x": []uint32{1, 0}, "table": table}
+		var v *host.Occurrence
+		allocs := testing.AllocsPerRun(10, func() {
+			v, err = root.Child("view", args)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		// Occurrence, slots, ports and one boxed array. The index pulled
+		// the words, so the length gate needs no additional snapshot.
+		if allocs > 5 {
+			t.Errorf("scan=%t allocated %.0f times, want at most 5", scan, allocs)
+		}
+		second := uint32(1)
+		if scan {
+			second = 2
+		}
+		expect(t, v, "pick", table[2+second], nil)
+		for range 2 {
+			c, err := v.Child("read", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expect(t, c, "size", uint32(2), nil)
+			c.Publish(nil)
+			overwriteField(t, c, "out", 2, second)
+		}
+	}
+}
+
+func TestDeferredFieldOwners(t *testing.T) {
+	calls := 0
+	g, err := program.Link(func(v lane.Event) {
+		x := lane.GPUInput[[]uint32](v, "x")
+		step := v.Child("step")
+		delta := lane.CPUInput[uint32](step, "delta")
+		words := lane.EachWith(func(x, d uint32) uint32 {
+			calls++
+			return x + d
+		}, x, delta)
+		lane.Store(step.Child("sums"), "out", lane.Scan(words))
+		lane.Store(step.Child("words"), "out", words)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := host.Start(&g, map[string]any{"x": []uint32{3, 7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The scan cannot release the sibling's words. Each step needs x again.
+	for _, d := range []uint32{1, 4} {
+		step, err := v.Child("step", map[string]any{"delta": d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := func(name string) *host.Occurrence {
+			t.Helper()
+			child, err := step.Child(name, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			child.Publish(nil)
+			return child
+		}
+		overwriteField(t, read("sums"), "out", 3+d, 10+2*d)
+		overwriteField(t, read("words"), "out", 3+d, 7+d)
+	}
+	if calls != 4 {
+		t.Fatalf("computed %d words, want 4", calls)
 	}
 }
 
@@ -489,6 +635,96 @@ func TestAdmissionIndex(t *testing.T) {
 	expect(t, p, "word", nil, iox.ErrWouldBlock)
 	p.Publish(nil)
 	expect(t, p, "word", uint32(9), nil)
+}
+
+func TestIndexOnDemand(t *testing.T) {
+	var params, reductions int
+	g, err := program.Link(func(v lane.Event) {
+		x := lane.CPUInput[[]uint32](v, "x")
+		p := v.Child("pick")
+		bias := lane.OnCPU(func(x uint32) uint32 {
+			params++
+			return x - 1
+		}, lane.CPUInput[uint32](p, "offset"))
+		weights := lane.EachWith(func(x, b uint32) uint32 { return x + b }, x, bias)
+		index := lane.Reduce(func(x, y uint32) uint32 {
+			reductions++
+			return x + y
+		}, lane.Scan(weights))
+		data := lane.CPUInput[[]uint32](p, "data")
+		lane.Now(p, "first", lane.At(data, lane.CPUInput[uint32](p, "i")))
+		lane.Now(p, "second", lane.At(data, index))
+		lane.Now(p, "index", index)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := host.Start(&g, map[string]any{"x": []uint32{0, 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"offset": uint32(1), "data": []uint32{7, 9}, "i": uint32(2)}
+	if _, err := v.Child("pick", args); err == nil || err.Error() != "word index 2 out of range for view/pick/data (length 2)" {
+		t.Fatal(err)
+	}
+	if params != 0 || reductions != 0 {
+		t.Fatal("computed a later index on rejection", params, reductions)
+	}
+	args["i"] = uint32(0)
+	p, err := v.Child("pick", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, p, "first", uint32(7), nil)
+	expect(t, p, "second", uint32(9), nil)
+	expect(t, p, "index", uint32(1), nil)
+	if params != 1 || reductions != 1 {
+		t.Fatal("expected one computation shared by the selection and result", params, reductions)
+	}
+}
+
+func TestIndexDepth(t *testing.T) {
+	const steps = 128
+	var frames int
+	g, err := program.Link(func(v lane.Event) {
+		one := lane.CPUInput[uint32](v, "one")
+		zero := lane.CPUInput[[]uint32](v, "zero")
+		index := lane.OnCPU(func(x uint32) uint32 {
+			// The first kernel must run without a call frame per consumer.
+			var pcs [steps]uintptr
+			frames = runtime.Callers(0, pcs[:])
+			return x - 1
+		}, one)
+		lane.Now(v, "start", index)
+		add := func(x, y uint32) uint32 { return x + y }
+		var field lane.Value[[]uint32]
+		for range steps {
+			index = lane.OnCPU2(add, one, index)
+			field = lane.EachWith(add, zero, index)
+			index = lane.Reduce(add, field)
+		}
+		data := lane.CPUInput[[]uint32](v, "data")
+		lane.Now(v, "word", lane.At(data, index))
+		lane.Now(v, "first", field)
+		lane.Later(v, "second", field)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]uint32, steps+1)
+	data[steps] = 9
+	v, err := host.Start(&g, map[string]any{"one": uint32(1), "zero": []uint32{0}, "data": data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, v, "start", uint32(0), nil)
+	expect(t, v, "word", uint32(9), nil)
+	// The final field also has two independent readers after the check.
+	overwriteField(t, v, "first", steps)
+	overwriteField(t, v, "second", steps)
+	if frames == steps {
+		t.Fatal("index evaluation grew the call stack with the dependency chain")
+	}
 }
 
 func TestRejectedSnapshot(t *testing.T) {

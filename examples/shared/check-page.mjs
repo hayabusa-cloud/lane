@@ -34,21 +34,45 @@ export async function checkDevice(adapter, run) {
   return result;
 }
 
-// Interrupt the first setup wait. The device stays live for the next run.
-export async function checkCanceledSetup(device, setup) {
-  const session = new AbortController();
-  const pending = setup(session.signal);
-  session.abort();
-  device.createRenderPipelineAsync = () => { throw Error("Started a render pipeline after cancellation"); };
+async function expectCancellation(pending, signal) {
   try {
     await pending;
   } catch (error) {
-    if (error === session.signal.reason) return;
+    if (signal.aborted && error === signal.reason) return;
     throw error;
+  }
+  throw Error("Renderer finished after cancellation");
+}
+
+// Cancel before setup, during its first wait and as the last pipeline
+// completes. The caller reuses this device for the normal draw.
+export async function checkCanceledSetup(device, setup) {
+  const aborted = AbortSignal.abort();
+  device.createShaderModule = () => { throw Error("Started a shader after cancellation"); };
+  try {
+    await expectCancellation(setup(aborted), aborted);
+  } finally {
+    delete device.createShaderModule;
+  }
+
+  const first = new AbortController();
+  const pending = setup(first.signal);
+  first.abort();
+  const render = device.createRenderPipelineAsync.bind(device);
+  device.createRenderPipelineAsync = () => { throw Error("Started a render pipeline after cancellation"); };
+  try {
+    await expectCancellation(pending, first.signal);
+
+    const last = new AbortController();
+    device.createRenderPipelineAsync = async descriptor => {
+      const pipeline = await render(descriptor);
+      last.abort();
+      return pipeline;
+    };
+    await expectCancellation(setup(last.signal), last.signal);
   } finally {
     delete device.createRenderPipelineAsync;
   }
-  throw Error("Renderer finished after cancellation");
 }
 
 // Run the page's own startup in a fresh realm. Interrupt a successful wait

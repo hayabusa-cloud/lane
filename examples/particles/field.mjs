@@ -21,9 +21,8 @@ export function seed() {
 
 // One instance reads one packed word directly from the Store destination.
 export async function renderer(device, canvas, signal) {
+  signal?.throwIfAborted();
   const format = navigator.gpu.getPreferredCanvasFormat();
-  const context = canvas.getContext("webgpu");
-  context.configure({device, format, alphaMode:"premultiplied"});
   const module = device.createShaderModule({code:`
     struct Vertex {
       @builtin(position) pos: vec4f,
@@ -59,6 +58,10 @@ export async function renderer(device, canvas, signal) {
       color:{srcFactor:"one",dstFactor:"one"}, alpha:{srcFactor:"one",dstFactor:"one-minus-src-alpha"}
     }}]}
   });
+  signal?.throwIfAborted();
+  // Leave the canvas untouched until the renderer is ready.
+  const context = canvas.getContext("webgpu");
+  context.configure({device, format, alphaMode:"premultiplied"});
   return vertices => {
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({colorAttachments:[{

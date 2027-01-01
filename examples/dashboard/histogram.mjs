@@ -4,6 +4,7 @@
 
 // Count samples once. Only the maximum of each half is passed to lane.
 export async function histogram(device, signal) {
+  signal?.throwIfAborted();
   const format = navigator.gpu.getPreferredCanvasFormat();
   const count = await device.createComputePipelineAsync({
     layout: "auto", compute: { entryPoint: "count", module: device.createShaderModule({code: `
@@ -39,6 +40,7 @@ export async function histogram(device, signal) {
     layout: "auto", vertex: {module: bars, entryPoint: "vertex"},
     fragment: {module: bars, entryPoint: "color", targets: [{format}]}
   });
+  signal?.throwIfAborted();
 
   return (canvas, samples, open) => {
     const context = canvas.getContext("webgpu");

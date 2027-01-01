@@ -26,6 +26,7 @@ async function verify(device) {
   canvas.width = 1024;
   canvas.height = 512;
   await checkCanceledSetup(device, signal => renderer(device, canvas, signal));
+  if (canvas.getContext("webgpu").getConfiguration()) throw Error("Canceled setup configured the canvas");
   const open = await create(device), draw = await renderer(device, canvas);
   const {STORAGE, COPY_SRC, COPY_DST, VERTEX, MAP_READ} = GPUBufferUsage;
   let expected = seed();

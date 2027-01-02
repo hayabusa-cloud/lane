@@ -787,6 +787,24 @@ const sentTwice = counted(send, {dest, data:words(1,7)}, 2);
 assert.deepEqual(sentTwice.results.running, words(2,16));
 assert.equal(await sentTwice.results.dest, dest);
 assert.deepEqual(uploads.shift(), words(2,14));
+// The preview needs two private snapshots. The stores share one upload
+// of the original field across the intervening child handlers.
+{
+  let parent = sent.child("shared", {data:words(3,7)});
+  const preview = parent.child("preview").results;
+  assert.deepEqual(preview.a, words(6,14));
+  assert.deepEqual(preview.b, words(4,8));
+  preview.a.fill(0);
+  preview.b.fill(0);
+  for (let i = 1; i < 64; i++) parent = parent.child("next");
+  const a = buffer(), b = buffer();
+  const stores = parent.child("next", {a,b}).results;
+  const [left,right] = await Promise.all([stores.a, stores.b]);
+  assert.equal(left, a);
+  assert.equal(right, b);
+  assert.deepEqual(uploads.splice(0), [words(3,7)]);
+  await clean();
+}
 // Both stores depend on one rank upload per child. A bad destination
 // affects just its store. Failed ranks invalidate both receipts.
 {

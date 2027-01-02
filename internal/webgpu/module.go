@@ -401,7 +401,7 @@ const arrayType = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag
 	} else {
 		s.WriteString("  return function view(inputs = {}) {\n")
 	}
-	h.event(&s, sizes, make(cpuSnapshots), 0, "    ")
+	h.event(&s, sizes, make(cpuSnapshots), 0, 0, "    ")
 	if len(p.Graph.Carry) > 0 {
 		// A tracing wrapper can throw before returning this view to advance.
 		s.WriteString("    if (owner) owner.view = root;\n    return root;\n")
@@ -417,5 +417,5 @@ const arrayType = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag
 		s.WriteString(";\n")
 	}
 	js := s.String()
-	return f.module(code.String(), js[:view], &setup, js[view:])
+	return f.module(code.String(), js[:view], &setup, h.lifted, js[view:])
 }

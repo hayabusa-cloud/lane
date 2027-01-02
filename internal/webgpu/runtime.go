@@ -8,7 +8,7 @@ package webgpu
 // known. Feature selection happens once, with no runtime template parser.
 type fragments []string
 
-func (f features) module(helpers, prelude string, setup *pipelines, body string) []byte {
+func (f features) module(helpers, prelude string, setup *pipelines, lifted fragments, body string) []byte {
 	// Device modules can combine direct, staged and field submissions.
 	// Keep both reservations constant so the backing arrays stay on the stack.
 	var p fragments
@@ -27,6 +27,7 @@ func (f features) module(helpers, prelude string, setup *pipelines, body string)
 	}
 	p = append(f.occurrences(p), helpers, prelude)
 	p = setup.emit(p)
+	p = append(p, lifted...)
 	p = append(p, body)
 	size := 0
 	for _, part := range p {

@@ -206,10 +206,43 @@ for (const reverse of [false, true]) {
   assert.throws(() => probe.child("confirm"), /not ready/);
 }
 assert.deepEqual(offsets.slice(6), [2052,2056,2052,2056,2052,2056]);
+// A long path must load and open before any child is requested. Interleave
+// roots, then reuse one admitted parent with two different local inputs.
+{
+  const gateDepth = 64, depth = 768;
+  const deep = await (await load("deep")).create(device);
+  function walk(event, count) {
+    for (let i = 0; i < count; i++) {
+      const parent = event;
+      event = parent.child("next");
+      parent.close();
+    }
+    return event;
+  }
+  function start(id) {
+    const view = deep({...field(id), index:513, labels:Uint32Array.of(id, id+1)});
+    view.results.legend.fill(0);
+    return {id, parent:walk(view, gateDepth - 1), map:maps.at(-1)};
+  }
+  const old = start(7), current = start(11);
+  for (const {parent, map, id} of [current, old]) {
+    assert.throws(() => parent.child("confirm", {get row() { assert.fail(); }}), /not ready/);
+    map.resolve();
+    await parent.ready.confirm;
+    const left = parent.child("confirm", {row:0}), right = parent.child("confirm", {row:1});
+    parent.close();
+    for (const [event, row] of [[right, 1], [left, 0]]) {
+      const r = walk(event, depth - gateDepth).results;
+      assert.equal(r.id, id);
+      assert.equal(await r.original, id);
+      assert.equal(r.label, id + row);
+    }
+  }
+}
 const lost = second.child("probe", coord);
 loss.resolve({message:"gone"});
 await assert.rejects(lost.ready.confirm, /gone/);
 assert.equal(offsets.at(-1), 2052);
-assert.equal(unmapped, 10);
-assert.equal(retired, 13);
+assert.equal(unmapped, 12);
+assert.equal(retired, 15);
 console.log(cases.length, "CPU cases, joint admission, bound fields, failed map, scopes and loss");

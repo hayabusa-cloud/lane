@@ -105,6 +105,8 @@ type handlers struct {
 	observed  []bool
 	decoders  map[readbackLayout]string
 	helpers   *strings.Builder
+	scope     *captures
+	lifted    fragments
 }
 
 // A private publication needs a fallback only when its first observer
@@ -145,11 +147,13 @@ func (h *handlers) localObservers(id int) []bool {
 	return h.observed
 }
 
-func (h *handlers) event(s *strings.Builder, sizes domains, snapshots cpuSnapshots, id int, indent string) {
+func (h *handlers) event(s *strings.Builder, sizes domains, snapshots cpuSnapshots, id, depth int, indent string) {
 	p, owners := h.plan, h.owners
 	g, b := p.Graph, p.Events[id]
 	e := g.Events[id]
-	h.checkAdmission(s, id, indent)
+	if h.scope != nil {
+		h.capture(id, sizes, snapshots)
+	}
 	if id != 0 && needsInputs(g, b) {
 		fmt.Fprintf(s, "%sinputs ??= {};\n", indent)
 	}
@@ -229,7 +233,7 @@ func (h *handlers) event(s *strings.Builder, sizes domains, snapshots cpuSnapsho
 	if h.features.Children {
 		snapshots.endEvent(g, b, owners)
 		if len(e.Children) > 0 {
-			h.children(s, sizes, snapshots, e.Children, indent)
+			h.children(s, sizes, snapshots, e.Children, depth+1, indent)
 		} else if done {
 			s.WriteString(", undefined")
 		}
@@ -260,7 +264,7 @@ func (h *handlers) joinJobs(s *strings.Builder, id int, indent string, jobs []st
 	writeText(s, "]).then(", release, ");\n")
 }
 
-func (h *handlers) children(s *strings.Builder, sizes domains, snapshots cpuSnapshots, children []int, indent string) {
+func (h *handlers) children(s *strings.Builder, sizes domains, snapshots cpuSnapshots, children []int, depth int, indent string) {
 	g := h.plan.Graph
 	s.WriteString(", (name, inputs) => {\n")
 	fmt.Fprintf(s, "%s  switch (name) {\n", indent)
@@ -271,6 +275,9 @@ func (h *handlers) children(s *strings.Builder, sizes domains, snapshots cpuSnap
 	// the inline cases reach 1 MiB, give each subsequent handler its
 	// own synchronous function without changing child admission.
 	const inlineBytes = 1 << 20
+	// A chain of first children never spends the sibling budget. Bound
+	// lexical nesting separately, including when loading the module.
+	const inlineDepth = 32
 	start := s.Len()
 	for k, child := range children {
 		separate := s.Len()-start >= inlineBytes
@@ -279,10 +286,18 @@ func (h *handlers) children(s *strings.Builder, sizes domains, snapshots cpuSnap
 			s.WriteString("return (inputs => ")
 		}
 		s.WriteString("{\n")
-		if k+1 == len(children) {
-			h.event(s, sizes, snapshots, child, indent+"      ")
+		path := sizes
+		if k+1 < len(children) {
+			path = branch
+		}
+		inner := indent + "      "
+		h.checkAdmission(s, child, inner)
+		if depth == inlineDepth {
+			h.lift(s, path, snapshots, child, inner)
 		} else {
-			h.event(s, branch, snapshots, child, indent+"      ")
+			h.event(s, path, snapshots, child, depth, inner)
+		}
+		if k+1 < len(children) {
 			branch.restore()
 		}
 		s.WriteString(indent)

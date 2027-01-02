@@ -141,6 +141,7 @@ func TestComposition(t *testing.T) {
 		{"mixed", "./testdata/mixed"},
 		{"picking", "../../examples/picking"},
 		{"requirements", "./testdata/requirements"},
+		{"deep", "./testdata/deep"},
 	} {
 		var out bytes.Buffer
 		if err := cli.Run([]string{"build", "-o", filepath.Join(dir, app.name+".mjs"), app.pkg}, &out); err != nil {

@@ -235,6 +235,84 @@ func TestLargeChildDispatcher(t *testing.T) {
 	}
 }
 
+func TestDeepChildDispatcher(t *testing.T) {
+	// Declare inputs after their consumers' events. Only one root word
+	// crosses the long path. A later stretch needs many distinct words.
+	g, err := program.Link(func(view lane.Event) {
+		deep := view
+		for range 512 {
+			deep = deep.Child("next")
+		}
+		x := lane.CPUInput[uint32](view, "x")
+		lane.Now(deep, "answer", x)
+		lane.Now(deep, "again", x)
+		lane.Now(deep, "local", lane.CPUInput[uint32](deep, "input"))
+		wide := deep
+		for range 64 {
+			wide = wide.Child("wide")
+		}
+		for i := range 257 {
+			name := strconv.Itoa(i)
+			lane.Now(wide, name, lane.CPUInput[uint32](deep, name))
+		}
+		lane.Now(view.Child("other"), "answer", lane.CPUInput[uint32](view, "otherValue"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.Direct(g, webgpu.Profile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := moduleText(p)
+	if !strings.Contains(js, "(inputs, v0) {") || strings.Contains(js, "(inputs, v0, v0") {
+		t.Fatal("expected a single inherited word across the long path")
+	}
+	if !strings.Contains(js, "(inputs, {v2, v3, ") {
+		t.Fatal("expected bounded call arity for the wide capture")
+	}
+}
+
+func TestDeepChildFields(t *testing.T) {
+	g, err := program.Link(func(view lane.Event) {
+		data := lane.GPUInput[[]uint32](view, "data")
+		labels := lane.CPUInput[[]uint32](view, "labels")
+		seed := lane.CPUInput[uint32](view, "seed")
+		scaled := lane.EachWith(projectParam, labels, seed)
+		child := view
+		for range 64 {
+			child = child.Child("next")
+		}
+		local := lane.CPUInput[[]uint32](child, "local")
+		lane.Now(child, "size", lane.Len(lane.Zip(projectParam, data, local)))
+		lane.Now(child, "values", lane.Zip(projectParam, scaled, local))
+		lane.Store(child, "out", seed)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.Direct(g, webgpu.Profile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The device input supplies only a count. The fused CPU loop also
+	// needs the words and its parameter, shared with the store.
+	found := false
+	for line := range strings.Lines(moduleText(p)) {
+		if !strings.HasPrefix(line, "  function child") {
+			continue
+		}
+		found = true
+		if strings.Contains(line, "v0") || !strings.Contains(line, "n0") ||
+			!strings.Contains(line, "v1") || !strings.Contains(line, "n1") || strings.Count(line, "v2") != 1 {
+			t.Errorf("unexpected captures: %s", line)
+		}
+	}
+	if !found {
+		t.Fatal("expected an out-of-line child handler")
+	}
+}
+
 func TestAdmissionReactions(t *testing.T) {
 	g, err := program.Link(func(v lane.Event) {
 		x := lane.GPUInput[uint32](v, "x")

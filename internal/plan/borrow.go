@@ -19,12 +19,37 @@ func (b *Batch) visitFields(nodes []program.Node, last map[int]Recipient, visit 
 		}
 	}
 	for _, i := range b.Snapshots {
-		if _, needed := last[i]; last == nil || needed {
+		if _, needed := last[i]; !nodes[i].Pending && (last == nil || needed) {
 			visit(i)
 		}
 	}
 	for _, i := range b.FieldUploads {
 		visit(i)
+	}
+}
+
+// VisitFieldReads reports CPU expressions to evaluate and external GPU
+// inputs to bind. A shared upload can read a different expression from
+// either of its consumers. Direct copies can bypass the passes entirely.
+func (b *Batch) VisitFieldReads(nodes []program.Node, last map[int]Recipient, cpu, gpu func(int)) {
+	b.visitFields(nodes, last, cpu)
+	input := func(i int) {
+		if nodes[i].GPUInput() {
+			gpu(i)
+		}
+	}
+	for _, pass := range b.Passes {
+		for _, i := range pass.Inputs {
+			input(i)
+		}
+	}
+	for _, i := range b.FieldReads {
+		input(i)
+	}
+	for _, i := range b.Reads {
+		if n := &nodes[i]; n.Op == program.Index {
+			input(n.From)
+		}
 	}
 }
 
@@ -57,29 +82,12 @@ func (p Plan) fieldReaders() map[int][]int {
 				cpu(j)
 			}
 		}
-		b.visitFields(nodes, last, cpu)
-
-		// Device passes already name their physical operands. A direct
-		// snapshot or point copy can bypass the passes entirely.
-		gpu := func(i int) {
-			if nodes[i].GPUInput() && seen[i] != event+1 {
+		b.VisitFieldReads(nodes, last, cpu, func(i int) {
+			if seen[i] != event+1 {
 				seen[i] = event + 1
 				readers[i] = append(readers[i], event)
 			}
-		}
-		for _, pass := range b.Passes {
-			for _, i := range pass.Inputs {
-				gpu(i)
-			}
-		}
-		for _, i := range b.FieldReads {
-			gpu(i)
-		}
-		for _, i := range b.Reads {
-			if n := &nodes[i]; n.Op == program.Index {
-				gpu(n.From)
-			}
-		}
+		})
 	}
 	return readers
 }

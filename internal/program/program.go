@@ -105,8 +105,9 @@ type Node struct {
 	Apply  func(dst, src []uint32, param any) `json:"-"`
 }
 
-// Dependencies yields the values the operation needs. Length retains the
-// original expression in From for diagnostics, but uses only leaf metadata.
+// Dependencies yields each distinct input once, in argument order.
+// A call such as Zip(f, x, x) reads x twice but is only one consumer.
+// Length keeps the original expression in From and uses only leaf metadata.
 func (n *Node) Dependencies(yield func(int) bool) {
 	if n.Op == Length {
 		for _, i := range n.Domain {
@@ -116,7 +117,7 @@ func (n *Node) Dependencies(yield func(int) bool) {
 		}
 		return
 	}
-	if n.From >= 0 && yield(n.From) && n.Other >= 0 {
+	if n.From >= 0 && yield(n.From) && n.Other >= 0 && n.Other != n.From {
 		yield(n.Other)
 	}
 }

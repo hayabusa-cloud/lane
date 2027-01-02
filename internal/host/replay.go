@@ -46,7 +46,7 @@ const (
 	fullValue
 )
 
-// A second word use rules out destructive reuse. Only readers that
+// A second word consumer rules out destructive reuse. Only readers that
 // survive evaluation need the words to remain available for delivery.
 type binding struct {
 	slot            int

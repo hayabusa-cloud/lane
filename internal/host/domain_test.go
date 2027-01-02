@@ -211,8 +211,11 @@ func TestDeferredFieldLastUse(t *testing.T) {
 			if scan {
 				x = lane.Scan(x)
 			}
-			words := lane.Each(func(x uint32) uint32 { return x + 1 }, x)
-			sum := lane.Reduce(func(x, y uint32) uint32 { return x + y }, words)
+			add := func(x, y uint32) uint32 { return x + y }
+			mapped := lane.Each(func(x uint32) uint32 { return x + 1 }, x)
+			// Zip reads both arguments before overwriting the mapped word.
+			words := lane.Zip(add, mapped, mapped)
+			sum := lane.Reduce(add, words)
 			lane.Now(v, "pick", lane.At(lane.CPUInput[[]uint32](v, "table"), sum))
 			c := v.Child("read")
 			lane.Now(c, "size", lane.Len(lane.Require(c, x)))
@@ -225,7 +228,7 @@ func TestDeferredFieldLastUse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		table := []uint32{0, 0, 0, 7, 8}
+		table := []uint32{6: 7, 8: 8}
 		args := map[string]any{"x": []uint32{1, 0}, "table": table}
 		var v *host.Occurrence
 		allocs := testing.AllocsPerRun(10, func() {
@@ -239,11 +242,11 @@ func TestDeferredFieldLastUse(t *testing.T) {
 		if allocs > 5 {
 			t.Errorf("scan=%t allocated %.0f times, want at most 5", scan, allocs)
 		}
-		second := uint32(1)
+		second := uint32(2)
 		if scan {
-			second = 2
+			second = 4
 		}
-		expect(t, v, "pick", table[2+second], nil)
+		expect(t, v, "pick", table[4+second], nil)
 		for range 2 {
 			c, err := v.Child("read", nil)
 			if err != nil {
@@ -251,7 +254,7 @@ func TestDeferredFieldLastUse(t *testing.T) {
 			}
 			expect(t, c, "size", uint32(2), nil)
 			c.Publish(nil)
-			overwriteField(t, c, "out", 2, second)
+			overwriteField(t, c, "out", 4, second)
 		}
 	}
 }

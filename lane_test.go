@@ -5,6 +5,7 @@
 package lane_test
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,25 @@ func TestLink(t *testing.T) {
 	}
 	if g.Path(2) != "view/region/press" || g.Uses[0].Node != g.Uses[1].Node || g.Uses[1].Node == g.Uses[2].Node || g.Uses[1].Hops != 2 || !g.Uses[2].Now {
 		t.Fatal(g.Uses)
+	}
+}
+
+func TestDependencyIdentity(t *testing.T) {
+	add := func(x, y uint32) uint32 { return x + y }
+	g, err := program.Link(func(v lane.Event) {
+		x := lane.CPUInput[uint32](v, "x")
+		y := lane.Map2(add, x, x)
+		lane.Now(v, "twice", y)
+		lane.Now(v, "three", lane.Map2(add, y, x))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range [][]int{{0}, {1, 0}} {
+		n := &g.Nodes[g.Uses[i].Node]
+		if got := slices.Collect(n.Dependencies); !slices.Equal(got, want) {
+			t.Fatalf("%s depends on %v, want %v", g.Uses[i].Name, got, want)
+		}
 	}
 }
 
